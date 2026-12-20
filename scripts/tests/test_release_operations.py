@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -337,6 +338,29 @@ class MetadataTests(GitFixture):
         ])
 
 
+class WorkerVersionTests(unittest.TestCase):
+    def test_identifies_release_client_on_both_channel_reads(self):
+        versions = {"stable": "1.2.3", "beta": "1.2.4-beta.1"}
+        responses = [io.BytesIO(json.dumps({"version": v}).encode()) for v in versions.values()]
+        with patch.object(release, "urlopen", side_effect=responses) as fetch:
+            self.assertEqual(release.delivered_versions(), versions)
+        self.assertEqual(fetch.call_count, 2)
+        for channel, call in zip(versions, fetch.call_args_list):
+            with self.subTest(channel=channel):
+                request = call.args[0]
+                self.assertEqual(request.full_url, f"{release.WORKER_URL}?channel={channel}")
+                self.assertEqual(call.kwargs["timeout"], 30)
+                self.assertEqual(request.get_header("Cache-control"), "no-cache")
+                self.assertEqual(request.get_header("User-agent"),
+                                 "Workforest-Release (+https://github.com/dliv/workforest)")
+
+    def test_rejects_stable_version_on_beta_channel(self):
+        responses = [io.BytesIO(b'{"version":"1.2.3"}') for _ in range(2)]
+        with patch.object(release, "urlopen", side_effect=responses):
+            with self.assertRaisesRegex(ValueError, "channel identity"):
+                release.delivered_versions()
+
+
 class PromotionTests(GitFixture):
     def setUp(self):
         super().setUp()
@@ -377,6 +401,15 @@ class PromotionTests(GitFixture):
             self.assertEqual(self.load(), self.manifest)
         for filename, data in self.files.items():
             self.assertEqual((self.output / filename).read_bytes(), data)
+        self.assertEqual(self.gh.writes(), [])
+
+    def test_worker_forbidden_stops_publish_before_dispatch(self):
+        forbidden = HTTPError(release.WORKER_URL, 403, "Forbidden", {}, None)
+        self.addCleanup(forbidden.close)
+        with working(self.root), patch.object(release, "urlopen", side_effect=forbidden):
+            with self.assertRaises(HTTPError) as error:
+                release.publish("1.2.3", self.head, 123, 1, self.gh)
+        self.assertEqual(error.exception.code, 403)
         self.assertEqual(self.gh.writes(), [])
 
     def test_verify_command_saves_artifacts_without_using_publication_state(self):
@@ -725,6 +758,32 @@ class PromotionTests(GitFixture):
                 self.assertIn("Publication stopped.", result["stderr"])
                 self.assertIn("effects are not rolled back", result["stderr"])
                 self.assertEqual(self.gh.writes(), [])
+
+    def test_worker_forbidden_after_assets_stops_before_tap(self):
+        self.matching_release()
+        context = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+                   "GITHUB_SHA": self.head, "GITHUB_REPOSITORY": release.REPO}
+        stderr = io.StringIO()
+
+        def read_worker(request, *, timeout):
+            if assets.called:
+                forbidden = HTTPError(request.full_url, 403, "Forbidden", {}, None)
+                self.addCleanup(forbidden.close)
+                raise forbidden
+            channel = request.full_url.split("?channel=")[-1]
+            version = self.manifest["worker_versions"][channel]
+            return io.BytesIO(json.dumps({"version": version}).encode())
+
+        with working(self.root), patch.dict(os.environ, context), \
+                patch.object(release, "urlopen", side_effect=read_worker), \
+                patch.object(release, "inspect_tap"), \
+                patch.object(release, "release_assets", wraps=release.release_assets) as assets, \
+                patch.object(release, "update_tap") as tap, redirect_stderr(stderr):
+            with self.assertRaises(HTTPError):
+                release.promote("1.2.3", self.head, 123, 1, self.gh)
+            tap.assert_not_called()
+        self.assertIn("completed phases: tag/release/exact assets", stderr.getvalue())
+        self.assertEqual(self.gh.writes(), [])
 
     def test_worker_failure_prevents_tap_and_reports_partial_publication(self):
         context = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
