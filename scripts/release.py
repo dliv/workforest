@@ -381,9 +381,14 @@ def verify_candidate(commit, run_id, attempt, output, gh):
 
 
 def delivered_versions():
+    # Cloudflare has rejected urllib's default User-Agent on the update endpoint.
+    headers = {
+        "User-Agent": f"Workforest-Release (+https://github.com/{REPO})",
+        "Cache-Control": "no-cache",
+    }
     result = {}
     for channel in ("stable", "beta"):
-        request = Request(f"{WORKER_URL}?channel={channel}", headers={"Cache-Control": "no-cache"})
+        request = Request(f"{WORKER_URL}?channel={channel}", headers=headers)
         with urlopen(request, timeout=30) as response:
             result[channel] = json.load(response)["version"]
         if release_identity(result[channel])["channel"] != channel:
