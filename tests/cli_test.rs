@@ -546,7 +546,7 @@ fn setup_new_env() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf
     (tmp, fake_home, worktree_base)
 }
 
-fn run_git(dir: &std::path::Path, args: &[&str]) {
+fn run_git(dir: &std::path::Path, args: &[&str]) -> Vec<u8> {
     let output = std::process::Command::new("git")
         .args(args)
         .current_dir(dir)
@@ -563,6 +563,7 @@ fn run_git(dir: &std::path::Path, args: &[&str]) {
         dir.display(),
         String::from_utf8_lossy(&output.stderr)
     );
+    output.stdout
 }
 
 #[test]
@@ -2152,6 +2153,130 @@ fn version_check_no_ambiguous_message() {
         "old ambiguous message should be gone: {}",
         stderr
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_refuses_a_link_in_place_of_a_managed_worktree() {
+    let (tmp, home, base) = setup_new_env();
+    bin_cmd()
+        .args(["new", "linked", "--mode", "feature", "--no-fetch"])
+        .env("HOME", &home)
+        .assert()
+        .success();
+    let forest = base.join("linked");
+    let worktree = forest.join("foo-api");
+    let moved = tmp.path().join("moved");
+    std::fs::rename(&worktree, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &worktree).unwrap();
+    let keep = moved.join("keep.txt");
+    std::fs::write(&keep, "retain").unwrap();
+    let source = tmp.path().join("src/foo-api");
+    let metadata = forest.join(".forest-meta.toml");
+    let before = std::fs::read(&metadata).unwrap();
+    let inventory = ["worktree", "list", "--porcelain", "-z"];
+    let registered = run_git(&source, &inventory);
+
+    for flag in ["--dry-run", "--confirm"] {
+        let output = bin_cmd()
+            .args(["reset", "--json", flag])
+            .env("HOME", &home)
+            .assert()
+            .code(1)
+            .get_output()
+            .stdout
+            .clone();
+        let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(result["errors"][0]["code"], "worktree-refused");
+        assert!(result["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("symlink"));
+        assert_eq!(result["forests"][0]["removed"], false);
+        assert!(worktree.is_symlink());
+        assert_eq!(forest.join("foo-web").is_dir(), flag == "--dry-run");
+        assert_eq!(run_git(&source, &inventory), registered);
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "retain");
+        assert_eq!(std::fs::read(&metadata).unwrap(), before);
+        assert!(expected_config_path(&home).exists());
+        run_git(
+            &source,
+            &["show-ref", "--verify", "refs/heads/testuser/linked"],
+        );
+        run_git(&worktree, &["rev-parse", "--is-inside-work-tree"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_entry_blocks_batch_cleanup_and_preserves_reset_state() {
+    let (tmp, home, base) = setup_new_env();
+    bin_cmd()
+        .args(["new", "visible", "--mode", "feature", "--no-fetch"])
+        .env("HOME", &home)
+        .assert()
+        .success();
+    std::os::unix::fs::symlink(tmp.path().join("offline"), base.join("hidden")).unwrap();
+    let state = tmp.path().join("state");
+    let file = state.join(bin_name()).join("state.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, inert_version_state()).unwrap();
+    for args in [["rm", "--all"], ["reset", "--confirm"]] {
+        bin_cmd()
+            .args(args)
+            .env("HOME", &home)
+            .state_home(&state)
+            .assert()
+            .code(1);
+        assert!(base.join("visible/foo-api").is_dir());
+        assert!(base.join("visible/.forest-meta.toml").is_file());
+        assert!(expected_config_path(&home).is_file());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            inert_version_state()
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn json_reset_rejects_non_utf8_forest_before_any_cleanup() {
+    use std::os::unix::ffi::OsStrExt;
+    let (tmp, home, base) = setup_new_env();
+    bin_cmd()
+        .args(["new", "first", "--mode", "feature", "--no-fetch"])
+        .env("HOME", &home)
+        .assert()
+        .success();
+    // A partially created forest can have metadata before its first worktree.
+    let raw = base.join(std::ffi::OsStr::from_bytes(b"raw-\xff"));
+    std::fs::create_dir(&raw).unwrap();
+    std::fs::write(
+        raw.join(".forest-meta.toml"),
+        "name = 'raw'\ncreated_at = '2026-01-01T00:00:00Z'\nmode = 'feature'\nrepos = []\n",
+    )
+    .unwrap();
+    let state = tmp.path().join("state");
+    let file = state.join(bin_name()).join("state.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, inert_version_state()).unwrap();
+    let result = bin_cmd()
+        .args(["reset", "--confirm", "--json"])
+        .env("HOME", &home)
+        .state_home(&state)
+        .assert()
+        .code(1)
+        .stderr("");
+    assert!(base.join("first/foo-api").is_dir());
+    assert!(raw.join(".forest-meta.toml").is_file());
+    assert!(expected_config_path(&home).is_file());
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        inert_version_state()
+    );
+    let json: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(json["error"]["code"], "command-failed");
+    assert!(json["error"]["message"].as_str().unwrap().contains("UTF-8"));
 }
 
 #[test]

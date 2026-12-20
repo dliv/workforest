@@ -215,10 +215,11 @@ pub enum Command {
     /// Preview with --dry-run --json. Actual deletion requires --confirm. --config-only
     /// keeps forest directories and worktrees while removing configuration and state.
     ///
-    /// Full reset has its own cleanup policy and can partially clean a forest; it does not
-    /// provide rm's whole-forest preflight guarantee. Inspect every JSON error and operation
-    /// result. Incomplete cleanup preserves configuration/state and exits 1. Use rm for
-    /// routine forest cleanup when retaining configuration is intended.
+    /// Full reset refuses symlinks in place of managed worktrees. Other worktrees
+    /// may still be removed. Inspect every error and operation result. Incomplete
+    /// forest cleanup preserves configuration and state and exits 1. With --json,
+    /// reset rejects non-UTF-8 result paths before cleanup. Use rm for routine
+    /// forest removal with whole-forest preflight.
     Reset {
         /// Confirm deletion (required unless --dry-run)
         #[arg(long)]

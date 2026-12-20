@@ -203,6 +203,41 @@ pub fn decide_reset_plan(config_only: bool, observation: ResetObservation) -> Re
     })
 }
 
+impl ResetPlan {
+    /// Every path serialized by ResetResult must be representable before cleanup starts.
+    /// A backup shares the config's parent and adds only an ASCII timestamp and suffix.
+    pub fn validate_json_paths(&self) -> Result<()> {
+        if self.config_path.to_str().is_none()
+            || self.state_path.to_str().is_none()
+            || self
+                .forests
+                .iter()
+                .any(|forest| forest.path.to_str().is_none())
+        {
+            bail!(
+                "--json refuses reset because a result path is not valid UTF-8\n  hint: inspect the paths with a plain reset --dry-run before retrying"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// A managed symlink cannot authorize removal of its target, in either preview or execution.
+pub fn refuse_reset_symlink(
+    repo: &RepoRmPlan,
+    errors: &mut Vec<CleanupIssue>,
+) -> (RmOutcome, bool) {
+    let message = format!(
+        "{}: reset refused because the worktree path is a symlink",
+        repo.name
+    );
+    errors.push(CleanupIssue::new(
+        CleanupIssueCode::WorktreeRefused,
+        message.clone(),
+    ));
+    (RmOutcome::Failed { error: message }, false)
+}
+
 /// The previewed outcome of removing one repo's worktree, from what a dry-run observed of it.
 /// Refusals are appended to `errors`.
 fn plan_reset_worktree_outcome(
@@ -210,6 +245,9 @@ fn plan_reset_worktree_outcome(
     observed: &RepoDryRunObservation,
     errors: &mut Vec<CleanupIssue>,
 ) -> (RmOutcome, bool) {
+    if observed.worktree_is_symlink {
+        return refuse_reset_symlink(repo, errors);
+    }
     if !repo.worktree_exists {
         if repo.source_exists {
             if let Some(msg) = worktree_metadata_refusal(repo, true, observed) {
@@ -737,6 +775,25 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_reset_checks_every_forest_before_execution() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut reset = plan(
+            vec![],
+            vec![forest("alpha", "one", false), forest("beta", "two", false)],
+        );
+        reset.validate_json_paths().unwrap();
+        reset.forests[1]
+            .path
+            .push(std::ffi::OsStr::from_bytes(b"bad-\xff"));
+        assert!(reset
+            .validate_json_paths()
+            .unwrap_err()
+            .to_string()
+            .contains("UTF-8"));
     }
 
     #[test]

@@ -159,7 +159,9 @@ git forest rm my-feature --discard-root-entry .idea --dry-run --json
 
 Dot-prefixed entries are not inherently disposable. For example, explicitly authorizing `.env` deletes it.
 
-Inaccessible or offline symlinked worktree bases, inaccessible forest entries, corrupt forest metadata, or metadata staged by an interrupted removal block `rm --all` and prevent `reset` from deleting config/state until recovery is complete. JSON removal refuses non-UTF-8 forest-root names before mutation rather than returning an incomplete path after cleanup.
+Inaccessible worktree bases or entries, corrupt forest metadata, or metadata staged by an interrupted removal block `rm --all` and prevent full `reset` from deleting config and state. This includes broken symlinks in the path to a base or directly inside it. Restore access before retrying.
+
+Full `reset` also refuses a symlink in place of a managed worktree. Other worktrees may still be removed. Before cleanup, `rm --json` checks that forest-root names are valid UTF-8 and `reset --json` checks all paths it needs to report.
 
 Named `status`, `exec`, and `rm` operations ignore unreadable metadata in unrelated forest directories while still rejecting an unreadable requested forest. `ls` similarly omits metadata-free dot-prefixed directories as worktree-base administrative state, but continues to list or report dot-prefixed directories that contain valid or unreadable forest metadata.
 

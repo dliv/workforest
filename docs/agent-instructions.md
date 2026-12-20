@@ -167,8 +167,10 @@ and submodule changes.
 
 `reset` is a separate operation for removing configuration/state and, unless
 `--config-only`, forests. It requires `--confirm` for actual deletion and can
-partially clean a forest. Use `git forest reset --help` and preview with
-`--dry-run --json` before choosing it; it is not routine forest removal.
+partially clean a forest. A symlink in place of a managed worktree causes
+`worktree-refused`. Other worktrees may still be removed. Preview with
+`git forest reset --dry-run --json`. If a result path is invalid UTF-8,
+JSON reset stops before cleanup. Use `git forest reset --dry-run` to inspect it.
 
 ## Agent Best Practices
 
@@ -178,7 +180,7 @@ partially clean a forest. Use `git forest reset --help` and preview with
 - **Treat disposable entries as deletion authority:** Configured entries are recursively deleted during ordinary `rm`. For older forests, inspect the entry and use repeatable `--discard-root-entry <entry>` only when its complete contents may be discarded.
 - **Dotfiles are not automatically safe:** Explicitly passing `.env` to `--discard-root-entry` deletes it. Never infer disposable entries merely because their names begin with a dot.
 - **Symlink boundary:** `rm` refuses a symlinked forest root even with `--force`. Inside a real forest, deleting an authorized symlink removes the link rather than following its target.
-- **Recovery blockers are intentional:** Inaccessible or offline symlinked worktree bases, inaccessible forest entries, corrupt forest metadata, or a staged metadata file left beside the worktree base block `rm --all` and prevent `reset` from deleting config/state. Preserve and repair the reported state before retrying.
+- **Recovery blockers are intentional:** Inaccessible bases or entries, broken symlinks along a base path or directly inside it, corrupt forest metadata, or staged metadata from an interrupted removal block `rm --all` and prevent full `reset` from deleting config and state. Preserve and repair the reported state before retrying.
 - **Named operations are scoped:** `status <name>`, `exec <name>`, and `rm <name>` ignore unreadable metadata in unrelated forest directories. They still reject unreadable metadata for the requested forest and command-level base inspection failures.
 - **Inspect inventory findings:** `git forest ls --json` continues past missing or unreadable metadata and exits 0 after producing the inventory, even when no readable forests exist. A command-level failure to enumerate a configured worktree base still exits 1.
 - **JSON requires representable paths:** `rm --json` refuses non-UTF-8 forest-root names before mutation. Inspect and rename the reported entry; do not silently retry the destructive command without JSON.

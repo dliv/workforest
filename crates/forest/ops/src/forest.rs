@@ -33,14 +33,27 @@ pub(crate) fn discover_forests(worktree_base: &Path) -> Result<Vec<ForestMeta>> 
 }
 
 pub(crate) fn discover_forests_with_dirs(worktree_base: &Path) -> Result<Vec<DiscoveredForest>> {
+    discover_forests_for(worktree_base, Discovery::Cleanup)
+}
+
+#[derive(Clone, Copy)]
+enum Discovery {
+    Cleanup,
+    Lookup,
+}
+
+fn discover_forests_for(worktree_base: &Path, purpose: Discovery) -> Result<Vec<DiscoveredForest>> {
     let mut forests: Vec<DiscoveredForest> = Vec::new();
 
     let Some(entries) = worktree_base_entries(worktree_base)? else {
+        if matches!(purpose, Discovery::Cleanup) {
+            check_missing_base(worktree_base)?;
+        }
         return Ok(forests);
     };
 
     for entry in entries {
-        let is_dir = entry_path_is_dir(&entry)?;
+        let is_dir = entry_path_is_dir(&entry, purpose)?;
         reject_staged_metadata_entry(&entry, is_dir)?;
         let path = entry.path();
         if !is_dir {
@@ -63,7 +76,7 @@ pub(crate) fn scan_forest_inventory(worktree_base: &Path) -> Result<Vec<ForestIn
 
     let mut inventory = Vec::new();
     for entry in entries {
-        let is_dir = entry_path_is_dir(&entry)?;
+        let is_dir = entry_path_is_dir(&entry, Discovery::Lookup)?;
         reject_staged_metadata_entry(&entry, is_dir)?;
         if !is_dir {
             continue;
@@ -135,7 +148,7 @@ fn find_forest_in_base(worktree_base: &Path, name_or_dir: &str) -> Result<Forest
     let mut alias_match = None;
     let mut unreadable_alias = None;
     for entry in entries {
-        let is_dir = entry_path_is_dir(&entry)?;
+        let is_dir = entry_path_is_dir(&entry, Discovery::Lookup)?;
         reject_staged_metadata_entry(&entry, is_dir)?;
         let path = entry.path();
         if !is_dir {
@@ -224,14 +237,35 @@ fn worktree_base_entries(path: &Path) -> Result<Option<Vec<DirEntry>>> {
     Ok(Some(entries))
 }
 
-fn entry_path_is_dir(entry: &DirEntry) -> Result<bool> {
+// A base may never have been created. Before cleanup, check that its nearest
+// existing component is reachable, even if several path components are missing.
+fn check_missing_base(base: &Path) -> Result<()> {
+    for path in base.components().as_path().ancestors() {
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => bail!(
+                "could not inspect worktree base {}: {}",
+                base.display(),
+                error
+            ),
+            Ok(metadata) if metadata.is_symlink() => {
+                path.metadata().with_context(|| format!(
+                    "could not read worktree base {} through symlink {}\n  hint: restore access before retrying",
+                    base.display(), path.display()
+                ))?;
+            }
+            Ok(_) => {}
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn entry_path_is_dir(entry: &DirEntry, purpose: Discovery) -> Result<bool> {
     match std::fs::metadata(entry.path()) {
         Ok(metadata) => Ok(metadata.is_dir()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // A dangling directory symlink or entry removed during inspection is
-            // not a discoverable forest. Other inspection failures remain blocking.
-            Ok(false)
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            && (matches!(purpose, Discovery::Lookup) || !entry.file_type()?.is_symlink()) => Ok(false),
         Err(error) => Err(anyhow::anyhow!(
             "could not inspect worktree-base entry {}: {}\n  hint: repair filesystem access before retrying",
             entry.path().display(),
@@ -416,7 +450,7 @@ fn resolve_current_forest(
         .unwrap_or(detected_meta_path);
 
     for base in worktree_bases {
-        for discovered in discover_forests_with_dirs(base)? {
+        for discovered in discover_forests_for(base, Discovery::Lookup)? {
             let meta_path = discovered.dir.join(META_FILENAME);
             let meta_key = meta_path.canonicalize().unwrap_or(meta_path);
             if meta_key == detected_meta_key {
@@ -603,6 +637,74 @@ mod tests {
         assert!(error
             .to_string()
             .contains("configured path exists but its target may be unavailable"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_forests_rejects_offline_base_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("linked-storage");
+        let base = link.join("nested/worktrees");
+        std::os::unix::fs::symlink(tmp.path().join("offline"), &link).unwrap();
+
+        let error = discover_forests_with_dirs(&base).expect_err("the linked storage is offline");
+        assert!(error.to_string().contains("could not read worktree base"));
+        assert!(error.to_string().contains(&link.display().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_forests_allows_missing_base_under_live_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("storage");
+        let link = tmp.path().join("linked-storage");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let base = link.join("nested/worktrees");
+        assert!(discover_forests_with_dirs(&base).unwrap().is_empty());
+        write_test_meta(&base.join("forest"), "forest", ForestMode::Feature);
+        let visible = discover_forests_with_dirs(&base).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].dir, base.join("forest"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_forests_rejects_offline_base_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("linked-forest");
+        std::os::unix::fs::symlink(tmp.path().join("offline"), &link).unwrap();
+
+        let error = discover_forests_with_dirs(tmp.path()).expect_err("the forest is offline");
+        assert!(error
+            .to_string()
+            .contains("could not inspect worktree-base entry"));
+        assert!(error.to_string().contains(&link.display().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lookup_and_inventory_still_skip_offline_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let broken = base.join("a-offline");
+        let target = tmp.path().join("target");
+        let visible = base.join("visible");
+        std::fs::create_dir(&base).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("offline"), &broken).unwrap();
+        write_test_meta(&target, "visible", ForestMode::Feature);
+        std::os::unix::fs::symlink(&target, &visible).unwrap();
+
+        let missing_base = broken.join("worktrees");
+        assert!(scan_forest_inventory(&missing_base).unwrap().is_empty());
+        assert_eq!(scan_forest_inventory(&base).unwrap().len(), 1);
+        let bases = [missing_base.as_path(), base.as_path()];
+        let named =
+            resolve_forest_multi(&bases, Some("visible"), unread_working_directory()).unwrap();
+        assert_eq!(named.0, visible);
+        let current = resolve_current_forest(&bases, &target).unwrap().unwrap();
+        assert_eq!(current.0, visible);
     }
 
     #[cfg(unix)]

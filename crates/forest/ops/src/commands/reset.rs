@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use super::rm::{self, CleanupIssue, CleanupIssueCode, RepoRmPlan, RmOutcome};
 use crate::forest::{dedupe_discovered_forests, discover_forests_with_dirs};
 use git_forest_core::plan::reset::{
-    decide_reset_plan, plan_to_confirm_required, plan_to_dry_run, repo_reset_entry, root_refused,
-    BaseScanFailure, ConfigObservation, DiscoveryObservation, FileResetEntry, ForestObservation,
-    ForestResetEntry, ResetFilesObservation, ResetObservation, ResetPlan,
+    decide_reset_plan, plan_to_confirm_required, plan_to_dry_run, refuse_reset_symlink,
+    repo_reset_entry, root_refused, BaseScanFailure, ConfigObservation, DiscoveryObservation,
+    FileResetEntry, ForestObservation, ForestResetEntry, ResetFilesObservation, ResetObservation,
+    ResetPlan,
 };
 pub use git_forest_core::plan::reset::{format_reset_human, format_reset_summary, ResetResult};
 
@@ -21,6 +22,8 @@ pub struct ResetPaths {
     pub state_path: Result<PathBuf>,
     /// `HOME`, for the config's `~` paths; `None` when unset or not Unicode.
     pub home: Option<String>,
+    /// Validate all result paths before a JSON reset can change anything.
+    pub require_utf8_json_paths: bool,
 }
 
 pub enum ResetProgress<'a> {
@@ -64,7 +67,12 @@ impl ResetRun {
 
 /// Plans a reset: observes the config, the state file and the forests, then decides.
 fn plan_reset(config_only: bool, run: ResetRun, paths: ResetPaths) -> Result<ResetPlan> {
-    decide_reset_plan(config_only, observe_reset(config_only, run, paths))
+    let require_utf8 = paths.require_utf8_json_paths;
+    let plan = decide_reset_plan(config_only, observe_reset(config_only, run, paths))?;
+    if require_utf8 {
+        plan.validate_json_paths()?;
+    }
+    Ok(plan)
 }
 
 // --- Observation (read-only) ---
@@ -78,6 +86,7 @@ fn observe_reset(config_only: bool, run: ResetRun, paths: ResetPaths) -> ResetOb
         config_path,
         state_path,
         home,
+        ..
     } = paths;
     let files = match (&config_path, &state_path) {
         (Ok(config_path), Ok(state_path)) => Some(observe_reset_files(
@@ -270,6 +279,23 @@ fn execute_reset(
 }
 
 fn remove_reset_worktree(repo: &RepoRmPlan, errors: &mut Vec<CleanupIssue>) -> (RmOutcome, bool) {
+    // Git may follow a replacement link during forced removal. Check the leaf
+    // again here even when a preview previously observed a real checkout.
+    match repo.worktree_path.symlink_metadata() {
+        Ok(metadata) if metadata.is_symlink() => return refuse_reset_symlink(repo, errors),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            let message = format!(
+                "{}: could not inspect worktree before reset: {e}",
+                repo.name
+            );
+            errors.push(CleanupIssue::new(
+                CleanupIssueCode::WorktreeRefused,
+                message.clone(),
+            ));
+            return (RmOutcome::Failed { error: message }, false);
+        }
+        _ => {}
+    }
     if !repo.worktree_exists {
         return remove_missing_reset_worktree(repo, errors);
     }
@@ -405,6 +431,7 @@ mod tests {
             config_path: resolved_config_path(root),
             state_path: resolved_state_path(root),
             home: None,
+            require_utf8_json_paths: false,
         }
     }
 
@@ -685,6 +712,32 @@ name = "{}"
         );
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("nothing to reset"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_config_only_reset_rejects_unrepresentable_paths_before_mutation() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = resolved_config_path(tmp.path()).unwrap();
+        let state = resolved_state_path(tmp.path()).unwrap();
+        for file in [&config, &state] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "keep").unwrap();
+        }
+        for bad_config in [true, false] {
+            let mut paths = reset_paths(tmp.path());
+            paths.require_utf8_json_paths = true;
+            let bad = tmp.path().join(std::ffi::OsStr::from_bytes(b"bad-\xff"));
+            if bad_config {
+                paths.config_path = Ok(bad);
+            } else {
+                paths.state_path = Ok(bad);
+            }
+            let error = cmd_reset(true, true, false, paths, chrono::Utc::now(), None).unwrap_err();
+            assert!(error.to_string().contains("UTF-8"));
+            assert!(config.exists() && state.exists());
+        }
     }
 
     #[test]
@@ -2121,6 +2174,67 @@ name = "repo-dangling"
         assert!(!result.forests[0].removed);
         assert!(forest_dir.exists());
         assert!(config_file.exists());
+    }
+
+    #[test]
+    fn confirmed_reset_preserves_present_locked_worktree() {
+        use crate::commands::new::{cmd_new, NewInputs};
+        use crate::testutil::TestEnv;
+        use git_forest_core::meta::{ForestMode, META_FILENAME};
+
+        let env = TestEnv::new();
+        let repo = env.create_repo_with_remote("repo");
+        let tmpl = env.default_template(&["repo"]);
+        cmd_new(
+            NewInputs {
+                name: "reset-locked".to_string(),
+                mode: ForestMode::Feature,
+                branch_override: None,
+                repo_branches: vec![],
+                no_fetch: true,
+                dry_run: false,
+            },
+            &tmpl,
+        )
+        .unwrap();
+
+        let base = env.worktree_base();
+        let forest_dir = base.join("reset-locked");
+        let worktree = forest_dir.join("repo");
+        crate::git::git(&repo, &["worktree", "lock", &worktree.to_string_lossy()]).unwrap();
+        let inventory_args = ["worktree", "list", "--porcelain", "-z"];
+        let inventory_before = crate::git::git(&repo, &inventory_args).unwrap();
+        let metadata = forest_dir.join(META_FILENAME);
+        let metadata_before = std::fs::read(&metadata).unwrap();
+        let tmp_root = base.parent().unwrap();
+        write_reset_config(tmp_root, &base, &repo, "repo");
+
+        let result = cmd_reset(
+            true,
+            false,
+            false,
+            reset_paths(tmp_root),
+            chrono::Utc::now(),
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            result.errors.iter().any(|issue| {
+                issue.code == CleanupIssueCode::WorktreeRemoveFailed
+                    && issue.message.contains("git worktree remove --force ")
+                    && issue.message.contains("stderr:")
+            }),
+            "{:?}",
+            result.errors
+        );
+        assert!(!result.forests[0].removed);
+        assert!(worktree.is_dir());
+        assert_eq!(
+            crate::git::git(&repo, &inventory_args).unwrap(),
+            inventory_before
+        );
+        assert_eq!(std::fs::read(metadata).unwrap(), metadata_before);
     }
 
     #[test]

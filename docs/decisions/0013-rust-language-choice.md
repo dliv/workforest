@@ -9,6 +9,8 @@ git-forest is a CLI tool that orchestrates git worktrees across multiple repos. 
 
 Performance is **not** the deciding factor. git-forest shells out to `git` for every meaningful operation; process spawning and git's own I/O dominate wall-clock time. The language runtime's speed is irrelevant compared to `git worktree add` or `git branch -d`.
 
+The Git backend choice has its own rationale and comparison in [ADR 0021](0021-installed-git-backend.md).
+
 ## Decision
 
 Use Rust. The reasons are correctness, safety, CLI ecosystem quality, compile-time checking, first-class assertions, and single-binary distribution — not speed.
