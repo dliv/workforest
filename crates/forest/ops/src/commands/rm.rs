@@ -5885,6 +5885,44 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_rm_preserves_worktree_dirtied_after_preflight() {
+        let env = TestEnv::new();
+        env.create_repo_with_remote("api");
+        let tmpl = env.default_template(&["api"]);
+        cmd_new(make_new_inputs("late-dirty", ForestMode::Feature), &tmpl).unwrap();
+        let dir = tmpl.worktree_base.join("late-dirty");
+        let metadata = dir.join(META_FILENAME);
+        let metadata_before = std::fs::read(&metadata).unwrap();
+        let meta = read_meta(&metadata).unwrap();
+        let file = dir.join("api").join("late-dirty.txt");
+
+        let result = cmd_rm(
+            &dir,
+            &meta,
+            false,
+            false,
+            Some(&|progress| {
+                if let RmProgress::RepoStarting { .. } = progress {
+                    std::fs::write(&file, "untracked work").unwrap();
+                }
+            }),
+        )
+        .unwrap();
+
+        assert!(!result.preflight_blocked);
+        assert!(matches!(
+            result.repos[0].worktree_removed,
+            RmOutcome::Failed { .. }
+        ));
+        assert!(result
+            .errors
+            .iter()
+            .any(|issue| issue.code == CleanupIssueCode::WorktreeRemoveFailed));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "untracked work");
+        assert_eq!(std::fs::read(metadata).unwrap(), metadata_before);
+    }
+
+    #[test]
     fn post_preflight_lock_retains_live_refusal_and_partial_results() {
         let env = TestEnv::new();
         env.create_repo_with_remote("api");

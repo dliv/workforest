@@ -584,6 +584,7 @@ fn run(
                 config_path: config_file,
                 state_path: state_file,
                 home,
+                require_utf8_json_paths: cli.json,
             };
             let result = if cli.json {
                 let r = commands::cmd_reset(confirm, config_only, dry_run, paths, now, None)?;
