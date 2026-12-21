@@ -1,15 +1,25 @@
-# v0.8.2
+# v0.9.0
 
-## Safer forest cleanup
+## Per-repo review branches must exist
 
-- `reset` refuses to remove a managed worktree that has been replaced by a symlink. The preview reports the same refusal. A confirmed reset can still remove other worktrees.
-- `rm --all` stops before cleanup if a broken symlink hides a configured base or an entry inside it. Full `reset` keeps configuration and state when discovery fails. Inspect the reported link and restore access before retrying.
-- `reset --json` checks all result paths for valid UTF-8 before making changes. If that check fails, use `git forest reset --dry-run` to inspect the paths.
+Previously, `git forest new pr-123 --mode review --repo-branch web=topic`
+could create a missing `topic` branch from the base commit. That left you
+reviewing the base commit under the PR's branch name.
 
-## Maintenance
+In review mode, each `--repo-branch` must now match a local branch or a
+remote-tracking ref for the configured remote. If any match is missing,
+preview and creation both exit 1 before adding any worktrees. The error
+names the repo and branch and includes a recovery hint. With `--json`, the
+error code is `command-failed`.
 
-- Refresh Rust dependencies and the worker build tools. Document why git-forest uses the installed Git executable.
+- Check the branch name and fetch the PR branch into the source repo. Both
+  preview and creation still fetch by default. `--no-fetch` uses local refs only.
+- For a companion repo, omit its `--repo-branch`. If you need a custom
+  branch for that repo, create it first. Feature mode and global `--branch`
+  behavior are unchanged.
+- Local branches still take precedence. Before reviewing, compare each
+  checkout's `git rev-parse HEAD` with the expected PR head SHA.
 
 **Upgrade** with `brew update && brew upgrade git-forest`.
 
-[Full changelog](https://github.com/dliv/workforest/compare/v0.8.1...v0.8.2)
+[Full changelog](https://github.com/dliv/workforest/compare/v0.8.2...v0.9.0)
