@@ -62,7 +62,16 @@ Creates worktrees with branches from the configured template (e.g., `username/my
 git forest new review-pr-123 --mode review \
   --repo-branch foo-api=feature/the-pr-branch
 ```
-Creates worktrees with `forest/review-pr-123` branches. Use `--repo-branch` to point specific repos at the PR's actual branch. Other repos get clean checkouts at their base branch.
+Use `--repo-branch` for each repo under review. Workforest prefers an existing
+local branch, then the configured remote’s tracking ref. If both are missing,
+preview and creation fail with exit 1 (`command-failed`) before any worktree
+is added. Check the branch name and fetch the PR branch into the source repo.
+Omit the override only for companion repos, which default to
+`forest/review-pr-123` and start from base when that branch is new.
+
+Before reviewing, compare `git -C <worktree> rev-parse --verify HEAD` with
+the expected full head SHA from each PR. Stop if either value is unavailable
+or they differ. A local branch can be stale even after a successful fetch.
 
 ### 2. Work in the Forest
 
@@ -209,6 +218,7 @@ git forest new review-pr-456 --mode review \
   --repo-branch api=feature/new-endpoint \
   --repo-branch web=feature/new-ui
 # work in ~/worktrees/review-pr-456/api/ and .../web/
+# Verify each worktree's HEAD against its PR head SHA before diffing.
 # diff against origin/<base>, not local <base> — local may be stale
 # git diff origin/main...feature/new-endpoint
 git forest rm review-pr-456

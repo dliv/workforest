@@ -708,7 +708,8 @@ mod tests {
     fn plan_review_mode_with_exception() {
         let env = TestEnv::new();
         env.create_repo_with_remote("foo-api");
-        env.create_repo_with_remote("foo-web");
+        let web = env.create_repo_with_remote("foo-web");
+        create_branch_with_unique_commit(&web, "sue/fix-dialog", "fix dialog");
         let tmpl = make_template_with_repos(&env, &["foo-api", "foo-web"]);
 
         let mut inputs = make_new_inputs("review-sues-dialog", ForestMode::Review);
@@ -724,6 +725,14 @@ mod tests {
         );
         // foo-web gets the exception branch
         assert_eq!(plan.repo_plans[1].branch.as_str(), "sue/fix-dialog");
+        assert!(matches!(
+            plan.repo_plans[0].checkout,
+            CheckoutKind::NewBranch
+        ));
+        assert!(matches!(
+            plan.repo_plans[1].checkout,
+            CheckoutKind::ExistingLocal
+        ));
     }
 
     // --- execute_plan ---
@@ -826,46 +835,30 @@ mod tests {
         env.create_repo_with_remote("foo-api");
         let tmpl = make_template_with_repos(&env, &["foo-api"]);
 
-        // Push a branch to the remote so TrackRemote can find it
-        let repo_path = env.repo_path("foo-api");
-        let run = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(args)
-                .current_dir(repo_path.as_ref())
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@test.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@test.com")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git {:?} failed", args);
+        // Create the PR directly on the bare remote so the source has no tracking ref yet.
+        let remote = env.root().join("bare/foo-api.git");
+        let head = create_branch_with_unique_commit(&remote, "sue/fix-dialog", "fix dialog");
+        let review = |no_fetch| NewInputs {
+            repo_branches: vec![("foo-api".into(), "sue/fix-dialog".into())],
+            no_fetch,
+            ..make_new_inputs("track-test", ForestMode::Review)
         };
-        run(&["checkout", "-b", "sue/fix-dialog"]);
-        run(&["commit", "--allow-empty", "-m", "feature"]);
-        run(&["push", "origin", "sue/fix-dialog"]);
-        run(&["checkout", "main"]);
-        run(&["branch", "-D", "sue/fix-dialog"]);
-        run(&["fetch", "origin"]);
+        let error = cmd_new(review(true), &tmpl).unwrap_err();
+        assert!(error.to_string().contains("origin/sue/fix-dialog"));
 
-        let mut inputs = make_new_inputs("track-test", ForestMode::Review);
-        inputs.repo_branches = vec![("foo-api".to_string(), "sue/fix-dialog".to_string())];
-        cmd_new(inputs, &tmpl).unwrap();
-
+        let result = cmd_new(review(false), &tmpl).unwrap();
+        assert!(matches!(
+            result.repos[0].checkout_kind,
+            CheckoutKind::TrackRemote
+        ));
         let worktree = env.worktree_base().join("track-test").join("foo-api");
-        let output = std::process::Command::new("git")
-            .args(["rev-parse", "--abbrev-ref", "@{u}"])
-            .current_dir(worktree.as_ref())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "review branch should track remote upstream"
+        assert_eq!(
+            crate::git::git(&worktree, &["rev-parse", "HEAD"]).unwrap(),
+            head
         );
-        let upstream = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            upstream.trim() == "origin/sue/fix-dialog",
-            "expected origin/sue/fix-dialog, got: {}",
-            upstream.trim()
+        assert_eq!(
+            crate::git::git(&worktree, &["rev-parse", "--abbrev-ref", "@{u}"]).unwrap(),
+            "origin/sue/fix-dialog"
         );
     }
 
@@ -890,7 +883,8 @@ mod tests {
     fn cmd_new_review_mode_with_repo_branch() {
         let env = TestEnv::new();
         env.create_repo_with_remote("foo-api");
-        env.create_repo_with_remote("foo-web");
+        let web = env.create_repo_with_remote("foo-web");
+        let head = create_branch_with_unique_commit(&web, "sue/fix-dialog", "fix dialog");
         let tmpl = make_template_with_repos(&env, &["foo-api", "foo-web"]);
 
         let mut inputs = make_new_inputs("review-test", ForestMode::Review);
@@ -901,6 +895,14 @@ mod tests {
         assert_eq!(result.repos.len(), 2);
         assert_eq!(result.repos[0].branch, "forest/review-test");
         assert_eq!(result.repos[1].branch, "sue/fix-dialog");
+        assert!(matches!(
+            result.repos[1].checkout_kind,
+            CheckoutKind::ExistingLocal
+        ));
+        assert_eq!(
+            crate::git::git(&result.repos[1].worktree_path, &["rev-parse", "HEAD"]).unwrap(),
+            head
+        );
     }
 
     #[test]

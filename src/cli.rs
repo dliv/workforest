@@ -80,8 +80,10 @@ pub enum Command {
     /// Create a new forest
     ///
     /// Create one worktree per configured repository. Feature mode uses the configured
-    /// branch-name template; review mode uses forest/<name>. --repo-branch selects an
-    /// existing branch for an individual repository; other repositories use their base.
+    /// branch-name template. Review mode defaults to forest/<name> for companion repos.
+    /// In review mode, each --repo-branch must match a local branch or a tracking ref
+    /// for the configured remote. A missing match blocks both preview and creation.
+    /// Feature mode and global --branch can create missing branches from base.
     ///
     /// Preview with --dry-run --json. Both preview and creation fetch by default, which
     /// updates local remote-tracking refs; add --no-fetch to use only existing local refs.
@@ -98,7 +100,7 @@ pub enum Command {
         /// Override default branch for all repos
         #[arg(long)]
         branch: Option<String>,
-        /// Per-repo branch override (format: repo-name=branch, repeatable)
+        /// Per-repo override (repo-name=branch, repeatable). Must exist in review mode
         #[arg(long = "repo-branch")]
         repo_branches: Vec<String>,
         /// Skip fetching remotes before creating

@@ -112,7 +112,12 @@ Options:
 
 **Feature mode:** All repos get a branch from the feature branch template (e.g., `user/{name}`) off their base branch.
 
-**Review mode:** All repos get `forest/{name}` branch. Use `--repo-branch` to point specific repos at a PR branch.
+**Review mode:** Companion repos default to `forest/{name}`, created from base if missing.
+Use `--repo-branch` for each PR branch. Workforest prefers a local branch, then
+the configured remote’s tracking ref. If neither exists, preview and creation
+both fail before adding any worktrees. Both fetch by default, even on a later
+failure. Use `--no-fetch` to rely on local refs alone. A global `--branch`
+can still create branches from base in repos without a per-repo override.
 
 ### `rm`
 

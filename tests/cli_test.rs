@@ -591,9 +591,18 @@ fn new_feature_mode_creates_forest() {
 
 #[test]
 fn new_review_mode_with_repo_branch() {
-    let (tmp, fake_home, _worktree_base) = setup_new_env();
+    let (tmp, fake_home, base) = setup_new_env();
+    let web = tmp.path().join("src/foo-web");
+    run_git(&web, &["checkout", "-b", "custom/branch"]);
+    run_git(&web, &["commit", "--allow-empty", "-m", "PR head"]);
+    let head = run_git(&web, &["rev-parse", "HEAD"]);
+    run_git(&web, &["checkout", "main"]);
+    let api_base = run_git(
+        &tmp.path().join("src/foo-api"),
+        &["rev-parse", "origin/main"],
+    );
 
-    bin_cmd()
+    let output = bin_cmd()
         .args([
             "new",
             "review-pr",
@@ -602,15 +611,83 @@ fn new_review_mode_with_repo_branch() {
             "--repo-branch",
             "foo-web=custom/branch",
             "--no-fetch",
+            "--json",
         ])
         .env("HOME", fake_home.to_str().unwrap())
         .env("XDG_CONFIG_HOME", fake_home.join(".config"))
         .assert()
-        .success()
-        .stdout(predicates::str::contains("forest/review-pr"))
-        .stdout(predicates::str::contains("custom/branch"));
+        .success();
+    let result: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(result["repos"][0]["branch"], "forest/review-pr");
+    assert_eq!(result["repos"][0]["checkout_kind"], "new_branch");
+    assert_eq!(result["repos"][1]["branch"], "custom/branch");
+    assert_eq!(result["repos"][1]["checkout_kind"], "existing_local");
+    let forest = base.join("review-pr");
+    assert_eq!(
+        run_git(&forest.join("foo-api"), &["rev-parse", "HEAD"]),
+        api_base
+    );
+    assert_eq!(
+        run_git(&forest.join("foo-web"), &["rev-parse", "HEAD"]),
+        head
+    );
+}
 
-    drop(tmp);
+#[test]
+fn new_review_missing_branch_refuses_the_whole_forest() {
+    let (tmp, home, base) = setup_new_env();
+    let api = tmp.path().join("src/foo-api");
+    let web = tmp.path().join("src/foo-web");
+    // A matching branch on a different remote must not satisfy the override.
+    run_git(&web, &["update-ref", "refs/remotes/other/topic", "HEAD"]);
+    let inventory = || {
+        [&api, &web].map(|repo| {
+            (
+                run_git(repo, &["for-each-ref", "refs/heads/"]),
+                run_git(repo, &["worktree", "list", "--porcelain", "-z"]),
+            )
+        })
+    };
+    let before = inventory();
+    for dry_run in [true, false] {
+        for json in [true, false] {
+            let mut cmd = bin_cmd();
+            cmd.args([
+                "new",
+                "review",
+                "--mode",
+                "review",
+                "--repo-branch",
+                "foo-web=topic",
+                "--no-fetch",
+            ])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"));
+            if dry_run {
+                cmd.arg("--dry-run");
+            }
+            if json {
+                cmd.arg("--json");
+            }
+            let failure = cmd.assert().code(1);
+            let output = failure.get_output();
+            let message = "review branch \"topic\" for repo \"foo-web\" not found locally or as remote-tracking ref \"origin/topic\"";
+            if json {
+                assert!(output.stderr.is_empty());
+                let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(doc["error"]["code"], "command-failed");
+                assert_eq!(doc["error"]["message"], message);
+                assert!(doc["error"]["hint"].as_str().unwrap().contains("fetch"));
+            } else {
+                assert!(output.stdout.is_empty());
+                let stderr = std::str::from_utf8(&output.stderr).unwrap();
+                assert!(stderr.contains(message), "{stderr}");
+                assert!(stderr.contains("\n  hint: "), "{stderr}");
+            }
+            assert!(!base.join("review").exists());
+            assert_eq!(inventory(), before);
+        }
+    }
 }
 
 #[test]

@@ -384,6 +384,21 @@ pub fn decide_forest(
             CheckoutKind::ExistingLocal
         } else if refs.remote_branch? {
             CheckoutKind::TrackRemote
+        } else if inputs.mode == ForestMode::Review
+            && inputs
+                .repo_branches
+                .iter()
+                .any(|(name, _)| name == repo.name.as_str())
+        {
+            // An explicit review target must never become a new branch at the base commit.
+            bail!(
+                "review branch {:?} for repo {:?} not found locally or as remote-tracking ref {:?}\n  \
+                 hint: check the name or fetch the PR branch into this repo. \
+                 Omit this --repo-branch only if the repo is for context",
+                branch.as_str(),
+                repo.name.as_str(),
+                format!("{}/{}", repo.remote, branch),
+            );
         } else {
             // Verify base branch exists on remote
             if !refs.remote_base? {
@@ -519,6 +534,56 @@ mod tests {
             *PathBuf::from("/forests/feat/fresh")
         );
         assert_eq!(plan.repo_plans[0].branch.as_str(), "testuser/feat");
+    }
+
+    #[test]
+    fn review_requires_an_existing_target_only_for_explicit_repo_branches() {
+        let mut tmpl = template(&["web"]);
+        tmpl.repos[0].remote = "upstream".into();
+        let mut request = inputs("pr");
+        request.mode = ForestMode::Review;
+        request.branch_override = Some("topic".into());
+        let missing = || observation(vec![repo(true, false, false, true)]);
+
+        // The same name can be created by --branch, but not by a review --repo-branch.
+        let plan = decide(&request, &tmpl, missing()).unwrap();
+        assert!(matches!(
+            plan.repo_plans[0].checkout,
+            CheckoutKind::NewBranch
+        ));
+        request.repo_branches.push(("web".into(), "topic".into()));
+        for base_exists in [true, false] {
+            let observed = observation(vec![repo(true, false, false, base_exists)]);
+            let error = decide(&request, &tmpl, observed).unwrap_err().to_string();
+            assert!(error.contains("review branch \"topic\""), "{error}");
+            assert!(error.contains("upstream/topic"), "{error}");
+        }
+
+        request.mode = ForestMode::Feature;
+        let plan = decide(&request, &tmpl, missing()).unwrap();
+        assert!(matches!(
+            plan.repo_plans[0].checkout,
+            CheckoutKind::NewBranch
+        ));
+    }
+
+    #[test]
+    fn review_override_prefers_local_and_preserves_required_ref_errors() {
+        let tmpl = template(&["web"]);
+        let mut request = inputs("pr");
+        request.mode = ForestMode::Review;
+        request.repo_branches.push(("web".into(), "topic".into()));
+        let observed = observation(vec![repo(true, true, true, false)]);
+        let plan = decide(&request, &tmpl, observed).unwrap();
+        assert!(matches!(
+            plan.repo_plans[0].checkout,
+            CheckoutKind::ExistingLocal
+        ));
+
+        let mut failed = repo(true, false, false, true);
+        failed.refs.as_mut().unwrap().remote_branch = Err(anyhow!("cannot read tracking ref"));
+        let error = decide(&request, &tmpl, observation(vec![failed])).unwrap_err();
+        assert_eq!(error.to_string(), "cannot read tracking ref");
     }
 
     #[test]
