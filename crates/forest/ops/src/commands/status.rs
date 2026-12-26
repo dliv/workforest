@@ -575,6 +575,45 @@ mod tests {
         assert_eq!(json["repos"][0]["branch_state"]["branch_drift"], false);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cmd_status_preserves_trailing_whitespace_in_worktree_roots() {
+        use git_forest_core::plan::lock_state::WorktreeLockState;
+
+        let env = TestEnv::new();
+        let names = ["plain", "space ", "newline\n"];
+        for name in names {
+            env.create_repo_with_remote(name);
+        }
+        let template = env.default_template(&names);
+        cmd_new(make_new_inputs("paths"), &template).unwrap();
+        let dir = template.worktree_base.join("paths");
+        let meta = read_meta(&dir.join(git_forest_core::meta::META_FILENAME)).unwrap();
+        for name in names {
+            crate::git::git(
+                &dir.join(name),
+                &["worktree", "lock", "--reason", "keep", "."],
+            )
+            .unwrap();
+        }
+
+        let result = cmd_status(&dir, &meta).unwrap();
+        assert_eq!(result.repos.len(), names.len());
+        for repo in result.repos {
+            assert!(matches!(repo.status, RepoStatusKind::Ok { .. }), "{repo:?}");
+            assert!(matches!(
+                &repo.branch_state.actual,
+                ActualBranchState::Branch { actual_branch } if actual_branch == "testuser/paths"
+            ));
+            assert_eq!(
+                repo.lock_state,
+                WorktreeLockState::Locked {
+                    reason: Some("keep".to_string()),
+                }
+            );
+        }
+    }
+
     #[test]
     fn cmd_status_reports_branch_metadata_drift() {
         let (_env, forest_dir, meta) = setup_single_repo_forest("status-drift");
