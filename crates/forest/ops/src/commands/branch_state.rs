@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::git::{read_head, worktree_root, Head};
+
 pub use git_forest_core::plan::branch_state::{ActualBranchState, WorktreeBranchState};
 
 /// Reads the branch state of the worktree at `worktree`, expected on `expected_branch`.
@@ -26,14 +28,9 @@ fn read_actual_branch(worktree: &Path) -> ActualBranchState {
         };
     }
 
-    if let Ok(actual_branch) =
-        crate::git::git(worktree, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-    {
-        return ActualBranchState::Branch { actual_branch };
-    }
-
-    match crate::git::git(worktree, &["rev-parse", "HEAD"]) {
-        Ok(actual_detached_head) => ActualBranchState::Detached {
+    match read_head(worktree) {
+        Ok(Head::Symbolic(actual_branch)) => ActualBranchState::Branch { actual_branch },
+        Ok(Head::Detached(actual_detached_head)) => ActualBranchState::Detached {
             actual_detached_head,
         },
         Err(e) => ActualBranchState::Unknown {
@@ -43,15 +40,8 @@ fn read_actual_branch(worktree: &Path) -> ActualBranchState {
 }
 
 fn verify_worktree_root(worktree: &Path) -> Result<(), String> {
-    let output = crate::git::git_bytes(worktree, &["rev-parse", "--show-toplevel"])
-        .map_err(|e| e.to_string())?;
-    // Git appends one LF. Any preceding whitespace, even another LF, belongs to the path.
-    let root = std::str::from_utf8(&output)
-        .map_err(|_| "git output was not valid UTF-8")?
-        .strip_suffix('\n')
-        .ok_or("git rev-parse --show-toplevel returned an unterminated path")?;
-    let top_level = Path::new(root);
-    let canonical_top_level = canonicalize_for_compare(top_level)?;
+    let top_level = worktree_root(worktree).map_err(|e| e.to_string())?;
+    let canonical_top_level = canonicalize_for_compare(&top_level)?;
     let canonical_worktree = canonicalize_for_compare(worktree)?;
 
     if canonical_top_level != canonical_worktree {

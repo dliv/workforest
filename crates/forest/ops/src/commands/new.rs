@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use crate::config::ResolvedTemplate;
 use crate::forest::write_meta;
 use crate::git::ref_exists;
+use crate::git::worktree::{self, NewBranchTracking, RemoveMode};
 use git_forest_core::meta::{ForestMeta, RepoMeta, META_FILENAME};
 use git_forest_core::paths::{forest_dir, AbsolutePath, ForestName};
 pub(crate) use git_forest_core::plan::new::{branch_created, plan_to_result};
@@ -90,13 +91,10 @@ fn resolve_commit(source: &AbsolutePath, start: &str) -> Result<String> {
 /// succeeds, so rollback never touches a branch another operation created.
 fn add_worktree<'a>(repo_plan: &'a RepoPlan, created: &mut Vec<CreatedWorktree<'a>>) -> Result<()> {
     let source = &repo_plan.source;
-    let dest_str = repo_plan.dest.to_string_lossy();
     let branch = repo_plan.branch.as_str();
-    // Canonical arg order (options before <path> <commit-ish>) for compatibility across git
-    // versions.
     match &repo_plan.checkout {
         CheckoutKind::ExistingLocal => {
-            crate::git::git(source, &["worktree", "add", &dest_str, branch])?;
+            worktree::add_existing(source, &repo_plan.dest, branch)?;
             created.push(CreatedWorktree {
                 source,
                 dest: &repo_plan.dest,
@@ -106,9 +104,12 @@ fn add_worktree<'a>(repo_plan: &'a RepoPlan, created: &mut Vec<CreatedWorktree<'
         CheckoutKind::TrackRemote => {
             let upstream = format!("{}/{}", repo_plan.remote, branch);
             let commit = resolve_commit(source, &upstream)?;
-            crate::git::git(
+            worktree::add_new_branch(
                 source,
-                &["worktree", "add", "-b", branch, &dest_str, &commit],
+                &repo_plan.dest,
+                branch,
+                &commit,
+                NewBranchTracking::GitDefault,
             )?;
             created.push(CreatedWorktree {
                 source,
@@ -124,17 +125,12 @@ fn add_worktree<'a>(repo_plan: &'a RepoPlan, created: &mut Vec<CreatedWorktree<'
         CheckoutKind::NewBranch => {
             let start = format!("{}/{}", repo_plan.remote, repo_plan.base_branch);
             let commit = resolve_commit(source, &start)?;
-            crate::git::git(
+            worktree::add_new_branch(
                 source,
-                &[
-                    "worktree",
-                    "add",
-                    "-b",
-                    branch,
-                    "--no-track",
-                    &dest_str,
-                    &commit,
-                ],
+                &repo_plan.dest,
+                branch,
+                &commit,
+                NewBranchTracking::Disabled,
             )?;
             created.push(CreatedWorktree {
                 source,
@@ -162,8 +158,7 @@ fn roll_back(plan: &ForestPlan, created: &[CreatedWorktree]) {
             worktree.dest,
             plan.forest_dir
         );
-        let dest = worktree.dest.to_string_lossy();
-        if crate::git::git(worktree.source, &["worktree", "remove", "--force", &dest]).is_ok() {
+        if worktree::remove(worktree.source, worktree.dest, RemoveMode::Force).is_ok() {
             removed.push(worktree);
         }
     }

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use super::rm::{self, CleanupIssue, CleanupIssueCode, RepoRmPlan, RmOutcome};
 use crate::forest::{dedupe_discovered_forests, discover_forests_with_dirs};
+use crate::git::worktree::{self, RemoveMode};
 use git_forest_core::plan::reset::{
     decide_reset_plan, plan_to_confirm_required, plan_to_dry_run, refuse_reset_symlink,
     repo_reset_entry, root_refused, BaseScanFailure, ConfigObservation, DiscoveryObservation,
@@ -300,14 +301,17 @@ fn remove_reset_worktree(repo: &RepoRmPlan, errors: &mut Vec<CleanupIssue>) -> (
         return remove_missing_reset_worktree(repo, errors);
     }
 
-    let wt_str = repo.worktree_path.to_string_lossy();
-    match crate::git::git(&repo.source, &["worktree", "remove", "--force", &wt_str]) {
-        Ok(_) => (RmOutcome::Success, true),
+    match worktree::remove(&repo.source, &repo.worktree_path, RemoveMode::Force) {
+        Ok(()) => (RmOutcome::Success, true),
         Err(_e) if repo.worktree_path.symlink_metadata().is_err() => {
             remove_missing_reset_worktree(repo, errors)
         }
         Err(e) => {
-            let msg = format!("warning: git worktree remove failed for {}: {}", wt_str, e);
+            let msg = format!(
+                "warning: git worktree remove failed for {}: {}",
+                repo.worktree_path.to_string_lossy(),
+                e
+            );
             errors.push(CleanupIssue::new(
                 CleanupIssueCode::WorktreeRemoveFailed,
                 msg.clone(),

@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::branch_state::read_branch_state;
 use crate::forest::{dedupe_discovered_forests, discover_forests_with_dirs};
-use crate::worktree_inventory::{read_worktree_inventory, WorktreeInventoryLock};
+use crate::git::worktree::{self, read_worktree_inventory, RemoveMode, WorktreeInventoryLock};
 use git_forest_core::meta::{ForestMeta, RepoMeta, META_FILENAME, STAGED_META_PREFIX};
 use git_forest_core::paths::{AbsolutePath, ForestName};
 use git_forest_core::plan::branch_state::{
@@ -673,15 +673,13 @@ fn remove_worktree(
         );
     }
 
-    let wt_path_str = repo_plan.worktree_path.to_string_lossy();
-    let mut args = vec!["worktree", "remove"];
-    if force {
-        args.push("--force");
-    }
-    args.push(&wt_path_str);
-
-    match crate::git::git(&repo_plan.source, &args) {
-        Ok(_) => (RmOutcome::Success, true),
+    let mode = if force {
+        RemoveMode::Force
+    } else {
+        RemoveMode::Ordinary
+    };
+    match worktree::remove(&repo_plan.source, &repo_plan.worktree_path, mode) {
+        Ok(()) => (RmOutcome::Success, true),
         Err(e) => {
             if force
                 && repo_plan.source_exists
@@ -731,7 +729,7 @@ pub(super) fn stale_missing_worktree_metadata_error(
 }
 
 fn prune_stale_worktree_metadata(repo_plan: &RepoRmPlan) -> Result<(), String> {
-    crate::git::git(&repo_plan.source, &["worktree", "prune", "--expire", "now"]).map_err(|e| {
+    worktree::prune_now(&repo_plan.source).map_err(|e| {
         format!(
             "{}: failed to prune stale missing worktree metadata: {}",
             repo_plan.name,
@@ -805,8 +803,8 @@ fn remove_corrupt_worktree_dir(
         return (RmOutcome::Failed { error: msg }, false);
     }
 
-    match crate::git::git(&repo_plan.source, &["worktree", "prune", "--expire", "now"]) {
-        Ok(_) => {
+    match worktree::prune_now(&repo_plan.source) {
+        Ok(()) => {
             match worktree_metadata_for_path(repo_plan, target_canonical.as_deref()) {
                 Ok(Some(_)) => {
                     let msg = format!(
