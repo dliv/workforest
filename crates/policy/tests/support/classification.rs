@@ -86,6 +86,8 @@ pub const MODULES: &[(&str, ModuleClass)] = &[
     ("crates/forest/ops/src/config.rs", ModuleClass::Shared),
     ("crates/forest/ops/src/forest.rs", ModuleClass::Shared),
     ("crates/forest/ops/src/git.rs", ModuleClass::Shared),
+    ("crates/forest/ops/src/git/refs.rs", ModuleClass::Shared),
+    ("crates/forest/ops/src/git/status.rs", ModuleClass::Shared),
     ("crates/forest/ops/src/git/worktree.rs", ModuleClass::Shared),
     ("crates/forest/ops/src/lib.rs", ModuleClass::Shared),
     (

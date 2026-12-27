@@ -2,6 +2,8 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+pub(crate) mod refs;
+pub(crate) mod status;
 pub(crate) mod worktree;
 
 #[expect(
@@ -38,18 +40,18 @@ fn successful_bytes(repo: &Path, args: &[&str], output: Output) -> Result<Vec<u8
     Ok(output.stdout)
 }
 
-pub fn git(repo: &Path, args: &[&str]) -> Result<String> {
+fn text(repo: &Path, args: &[&str]) -> Result<String> {
     let stdout =
         String::from_utf8(git_bytes(repo, args)?).context("git output was not valid UTF-8")?;
     Ok(stdout.trim_end().to_string())
 }
 
-pub(crate) fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
+fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
     successful_bytes(repo, args, capture(repo, args)?)
 }
 
 /// Presence is distinct from empty values and failed config reads. Callers supply an exact key.
-pub(crate) fn config_key_present(repo: &Path, key: &str) -> Result<bool> {
+fn config_key_present(repo: &Path, key: &str) -> Result<bool> {
     let args = ["config", "--null", "--get-all", key];
     let output = capture(repo, &args)?;
     if output.status.success() {
@@ -64,12 +66,17 @@ pub(crate) fn config_key_present(repo: &Path, key: &str) -> Result<bool> {
     successful_bytes(repo, &args, output).map(|_| true)
 }
 
+pub(crate) fn fetch(repo: &Path, remote: &str) -> Result<()> {
+    text(repo, &["fetch", remote])?;
+    Ok(())
+}
+
 /// Check if a ref exists. Returns true if `git show-ref --verify <refname>` succeeds.
 #[expect(
     clippy::disallowed_methods,
     reason = "crates/forest/ops/src/git.rs is the one git subprocess wrapper"
 )]
-pub fn ref_exists(repo: &Path, refname: &str) -> Result<bool> {
+pub(crate) fn ref_exists(repo: &Path, refname: &str) -> Result<bool> {
     let output = Command::new("git")
         .args(["show-ref", "--verify", refname])
         .current_dir(repo)
@@ -88,7 +95,7 @@ pub fn ref_exists(repo: &Path, refname: &str) -> Result<bool> {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
         Some(code) => {
-            if git(repo, &["rev-parse", "--git-dir"]).is_ok() {
+            if text(repo, &["rev-parse", "--git-dir"]).is_ok() {
                 return Ok(false);
             }
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -142,12 +149,18 @@ pub(crate) enum Head {
 
 /// Read HEAD, allowing an unborn branch to succeed as a symbolic ref.
 pub(crate) fn read_head(path: &Path) -> Result<Head> {
-    if let Ok(branch) = git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+    if let Ok(branch) = text(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
         return Ok(Head::Symbolic(branch));
     }
 
     // Preserve the fallback on any symbolic lookup error and report the second error if it fails.
-    git(path, &["rev-parse", "HEAD"]).map(Head::Detached)
+    text(path, &["rev-parse", "HEAD"]).map(Head::Detached)
+}
+
+// Fixtures can set up arbitrary repository states. Commands use named operations.
+#[cfg(test)]
+pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String> {
+    text(repo, args)
 }
 
 #[cfg(test)]

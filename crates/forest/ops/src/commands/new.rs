@@ -3,8 +3,8 @@ use chrono::{DateTime, Utc};
 
 use crate::config::ResolvedTemplate;
 use crate::forest::write_meta;
-use crate::git::ref_exists;
 use crate::git::worktree::{self, NewBranchTracking, RemoveMode};
+use crate::git::{ref_exists, refs};
 use git_forest_core::meta::{ForestMeta, RepoMeta, META_FILENAME};
 use git_forest_core::paths::{forest_dir, AbsolutePath, ForestName};
 pub(crate) use git_forest_core::plan::new::{branch_created, plan_to_result};
@@ -78,14 +78,6 @@ struct CreatedBranch<'a> {
     commit: String,
 }
 
-/// The commit `start` names in `source` now.
-fn resolve_commit(source: &AbsolutePath, start: &str) -> Result<String> {
-    crate::git::git(
-        source,
-        &["rev-parse", "--verify", &format!("{}^{{commit}}", start)],
-    )
-}
-
 /// Adds one repo's worktree. A branch the add creates starts at the commit its start point
 /// names when execution resolves it, and is recorded with that commit only after the add
 /// succeeds, so rollback never touches a branch another operation created.
@@ -103,7 +95,7 @@ fn add_worktree<'a>(repo_plan: &'a RepoPlan, created: &mut Vec<CreatedWorktree<'
         }
         CheckoutKind::TrackRemote => {
             let upstream = format!("{}/{}", repo_plan.remote, branch);
-            let commit = resolve_commit(source, &upstream)?;
+            let commit = refs::resolve_commit(source, &upstream)?;
             worktree::add_new_branch(
                 source,
                 &repo_plan.dest,
@@ -119,12 +111,11 @@ fn add_worktree<'a>(repo_plan: &'a RepoPlan, created: &mut Vec<CreatedWorktree<'
                     commit,
                 }),
             });
-            let set_upstream = format!("--set-upstream-to={}", upstream);
-            crate::git::git(source, &["branch", &set_upstream, branch])?;
+            refs::set_upstream(source, branch, &upstream)?;
         }
         CheckoutKind::NewBranch => {
             let start = format!("{}/{}", repo_plan.remote, repo_plan.base_branch);
-            let commit = resolve_commit(source, &start)?;
+            let commit = refs::resolve_commit(source, &start)?;
             worktree::add_new_branch(
                 source,
                 &repo_plan.dest,
@@ -164,11 +155,7 @@ fn roll_back(plan: &ForestPlan, created: &[CreatedWorktree]) {
     }
     for worktree in removed {
         if let Some(branch) = &worktree.branch {
-            let refname = format!("refs/heads/{}", branch.name);
-            let _ = crate::git::git(
-                worktree.source,
-                &["update-ref", "-d", &refname, &branch.commit],
-            );
+            let _ = refs::delete_if_unchanged(worktree.source, branch.name, &branch.commit);
         }
     }
     let _ = std::fs::remove_dir_all(&plan.forest_dir);
@@ -238,7 +225,7 @@ pub fn cmd_new_at(
     if !inputs.no_fetch {
         for repo in &tmpl.repos {
             if repo.path.is_dir() {
-                crate::git::git(&repo.path, &["fetch", &repo.remote]).map_err(|error| {
+                crate::git::fetch(&repo.path, &repo.remote).map_err(|error| {
                     anyhow!(
                         "{:#}\n  hint: check that the remote is reachable, or pass `--no-fetch` to plan from the refs already fetched",
                         error
