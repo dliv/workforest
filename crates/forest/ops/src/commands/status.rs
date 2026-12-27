@@ -2,6 +2,7 @@ use anyhow::Result;
 use std::path::Path;
 
 use super::branch_state::{path_exists_or_symlink, read_branch_state, ActualBranchState};
+use crate::git::status::{self as git_status, ReadError};
 use git_forest_core::meta::{ForestMeta, RepoMeta};
 pub use git_forest_core::plan::status::format_status_human;
 use git_forest_core::plan::status::{
@@ -10,7 +11,6 @@ use git_forest_core::plan::status::{
     RepoStatusKind, StatusResult, StatusSummary, SummaryUnavailableReason, UpstreamComparison,
 };
 use git_forest_core::plan::status_protocol::{
-    has_remote_refs, parse_comparison, parse_count, parse_exact_ref, parse_porcelain,
     valid_refname, CommitId, ObservedHead, PorcelainStatus,
 };
 
@@ -34,7 +34,7 @@ pub fn cmd_status(forest_dir: &Path, meta: &ForestMeta) -> Result<StatusResult> 
                 message: branch_lookup_error.clone(),
             }
         } else {
-            match crate::git::git(&worktree, &["status", "-sb"]) {
+            match git_status::short(&worktree) {
                 Ok(output) => RepoStatusKind::Ok {
                     output,
                     summary: read_summary(&worktree, repo),
@@ -59,34 +59,17 @@ pub fn cmd_status(forest_dir: &Path, meta: &ForestMeta) -> Result<StatusResult> 
     })
 }
 
-const PORCELAIN_ARGS: &[&str] = &[
-    "status",
-    "--porcelain=v2",
-    "--branch",
-    "--ahead-behind",
-    "--untracked-files=all",
-    "--ignore-submodules=none",
-    "--find-renames=50%",
-    "-z",
-];
-
 fn read_summary(worktree: &Path, repo: &RepoMeta) -> StatusSummary {
-    let bytes = match crate::git::git_bytes(worktree, PORCELAIN_ARGS) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return StatusSummary::Unavailable {
-                reason: SummaryUnavailableReason::ObservationFailed,
-                message: error.to_string(),
-            }
-        }
-    };
-    let observed = match parse_porcelain(&bytes) {
+    let observed = match git_status::porcelain(worktree) {
         Ok(observed) => observed,
-        Err(message) => {
-            return StatusSummary::Unavailable {
-                reason: SummaryUnavailableReason::InvalidOutput,
-                message,
-            }
+        Err(error) => {
+            let (reason, message) = match error {
+                ReadError::Git(e) => (SummaryUnavailableReason::ObservationFailed, e.to_string()),
+                ReadError::InvalidOutput(message) => {
+                    (SummaryUnavailableReason::InvalidOutput, message)
+                }
+            };
+            return StatusSummary::Unavailable { reason, message };
         }
     };
     // Invocation-local reuse only: both fields must name the same exact ref.
@@ -121,29 +104,15 @@ fn compare_target(
             "invalid comparison ref".to_string(),
         ));
     }
-    let bytes = crate::git::git_bytes(
-        worktree,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)%00%(objecttype)",
-            "--",
-            target,
-        ],
-    )
-    .map_err(|e| TargetFailure::Observation(e.to_string()))?;
-    let row = parse_exact_ref(&bytes, target).map_err(TargetFailure::Observation)?;
-    let Some(row) = row.filter(|row| row.detail == "commit") else {
+    let Some(commit) =
+        git_status::comparison_commit(worktree, target).map_err(TargetFailure::Observation)?
+    else {
         return Err(TargetFailure::Unavailable(
             "comparison ref does not name a known commit".to_string(),
         ));
     };
-    let range = format!("{}...{}", head.as_str(), row.id.as_str());
-    let counts = crate::git::git_bytes(
-        worktree,
-        &["rev-list", "--left-right", "--count", &range, "--"],
-    )
-    .map_err(|e| TargetFailure::Observation(e.to_string()))?;
-    let (ahead, behind) = parse_comparison(&counts).map_err(TargetFailure::Observation)?;
+    let (ahead, behind) =
+        git_status::ahead_behind(worktree, head, &commit).map_err(TargetFailure::Observation)?;
     Ok(CommitComparison {
         r#ref: target.to_string(),
         ahead,
@@ -193,19 +162,7 @@ fn observe_upstream(
         ObservedHead::Detached => return UpstreamComparison::Detached,
         ObservedHead::Branch(branch) => branch,
     };
-    let branch_ref = format!("refs/heads/{branch}");
-    let row = crate::git::git_bytes(
-        worktree,
-        &[
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)%00%(upstream)",
-            "--",
-            &branch_ref,
-        ],
-    )
-    .map_err(|e| e.to_string())
-    .and_then(|bytes| parse_exact_ref(&bytes, &branch_ref));
-    let row = match row {
+    let row = match git_status::upstream_row(worktree, branch) {
         Err(error) => {
             return upstream_unavailable(
                 None,
@@ -224,16 +181,14 @@ fn observe_upstream(
     };
     let target = row.detail;
     if target.is_empty() {
-        let remote = crate::git::config_key_present(worktree, &format!("branch.{branch}.remote"));
-        let merge = crate::git::config_key_present(worktree, &format!("branch.{branch}.merge"));
-        return match (remote, merge) {
-            (Ok(false), Ok(false)) => UpstreamComparison::NotConfigured,
-            (Err(error), _) | (_, Err(error)) => upstream_unavailable(
+        return match git_status::has_upstream_config(worktree, branch) {
+            Ok(false) => UpstreamComparison::NotConfigured,
+            Err(error) => upstream_unavailable(
                 None,
                 ComparisonUnavailableReason::ObservationFailed,
                 error.to_string(),
             ),
-            _ => upstream_unavailable(
+            Ok(true) => upstream_unavailable(
                 None,
                 ComparisonUnavailableReason::TargetUnavailable,
                 "upstream configuration cannot be mapped to a local ref",
@@ -307,50 +262,19 @@ fn observe_remote_count(worktree: &Path, head: Option<&CommitId>) -> KnownRemote
             "HEAD has no commit".to_string(),
         );
     };
-    let refs = match crate::git::git_bytes(
-        worktree,
-        &["for-each-ref", "--format=%(refname)", "--", "refs/remotes/"],
-    ) {
-        Ok(refs) => refs,
-        Err(error) => {
-            return unavailable(
-                RemoteCountUnavailableReason::ObservationFailed,
-                error.to_string(),
-            )
+    match git_status::count_not_on_remotes(worktree, head) {
+        Ok(Some(count)) => KnownRemoteCommits::Available { count },
+        Ok(None) => unavailable(
+            RemoteCountUnavailableReason::NoRemoteRefs,
+            "no local remote-tracking refs are known".to_string(),
+        ),
+        Err(ReadError::Git(error)) => unavailable(
+            RemoteCountUnavailableReason::ObservationFailed,
+            error.to_string(),
+        ),
+        Err(ReadError::InvalidOutput(message)) => {
+            unavailable(RemoteCountUnavailableReason::InvalidOutput, message)
         }
-    };
-    match has_remote_refs(&refs) {
-        Ok(true) => {}
-        Ok(false) => {
-            return unavailable(
-                RemoteCountUnavailableReason::NoRemoteRefs,
-                "no local remote-tracking refs are known".to_string(),
-            )
-        }
-        Err(message) => return unavailable(RemoteCountUnavailableReason::InvalidOutput, message),
-    }
-    let count = match crate::git::git_bytes(
-        worktree,
-        &[
-            "rev-list",
-            "--count",
-            head.as_str(),
-            "--not",
-            "--remotes",
-            "--",
-        ],
-    ) {
-        Ok(count) => count,
-        Err(error) => {
-            return unavailable(
-                RemoteCountUnavailableReason::ObservationFailed,
-                error.to_string(),
-            )
-        }
-    };
-    match parse_count(&count) {
-        Ok(count) => KnownRemoteCommits::Available { count },
-        Err(message) => unavailable(RemoteCountUnavailableReason::InvalidOutput, message),
     }
 }
 
@@ -441,6 +365,35 @@ mod tests {
         let value = summary(&dir, &meta);
         assert_eq!(value["base"]["reason"], "metadata_remote_missing");
         assert_eq!(value["upstream"]["ahead"], 1);
+    }
+
+    #[test]
+    fn either_upstream_key_distinguishes_unmapped_from_not_configured() {
+        let (_env, dir, meta) = setup_single_repo_forest("partial-upstream");
+        let wt = dir.join("foo-api");
+        let branch = &meta.repos[0].branch;
+        // Keep Git from inferring an upstream for a lone merge key.
+        crate::git::git(
+            &wt,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/main:refs/remotes/origin/main",
+            ],
+        )
+        .unwrap();
+        for (field, value) in [("remote", "origin"), ("merge", "refs/heads/other")] {
+            let key = format!("branch.{branch}.{field}");
+            crate::git::git(&wt, &["config", &key, value]).unwrap();
+            let observed = summary(&dir, &meta);
+            assert_eq!(
+                observed["upstream"]["reason"], "target_unavailable",
+                "{key}: {observed}"
+            );
+            assert!(observed["upstream"]["ref"].is_null(), "{key}: {observed}");
+            assert_eq!(observed["base"]["type"], "available");
+            crate::git::git(&wt, &["config", "--unset", &key]).unwrap();
+        }
     }
 
     #[test]

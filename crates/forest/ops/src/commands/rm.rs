@@ -3,6 +3,8 @@ use std::path::{Component, Path, PathBuf};
 
 use super::branch_state::read_branch_state;
 use crate::forest::{dedupe_discovered_forests, discover_forests_with_dirs};
+use crate::git::refs::{self, DeleteMode};
+use crate::git::status::{self as git_status, DirtinessMode};
 use crate::git::worktree::{self, read_worktree_inventory, RemoveMode, WorktreeInventoryLock};
 use git_forest_core::meta::{ForestMeta, RepoMeta, META_FILENAME, STAGED_META_PREFIX};
 use git_forest_core::paths::{AbsolutePath, ForestName};
@@ -173,12 +175,7 @@ fn observe_repo_with_dirtiness(
         && worktree_exists
         && !worktree_is_symlink
         && !matches!(&branch_state.actual, ActualBranchState::Unknown { .. })
-        && crate::git::git(
-            &worktree_path,
-            &["--no-optional-locks", "status", "--porcelain"],
-        )
-        .map(|output| !output.is_empty())
-        .unwrap_or(false);
+        && git_status::is_dirty(&worktree_path, DirtinessMode::GitDefaults).unwrap_or(false);
     RepoObservation {
         worktree_inside_forest: worktree_path_is_inside_forest(&worktree_path, forest_dir),
         worktree_exists,
@@ -283,22 +280,8 @@ fn detached_head_safety(
 }
 
 fn detached_head_is_preserved(source: &AbsolutePath, head: &str) -> Result<bool> {
-    let commit = format!("{}^{{commit}}", head);
-    let full_head = crate::git::git(source, &["rev-parse", "--verify", &commit])?;
-    let containing_refs = crate::git::git(
-        source,
-        &[
-            "for-each-ref",
-            "--contains",
-            &full_head,
-            "--format=%(refname)",
-            "refs/heads",
-            "refs/remotes",
-            "refs/tags",
-        ],
-    )?;
-
-    Ok(containing_refs.lines().next().is_some())
+    let full_head = refs::resolve_commit(source, head)?;
+    refs::reachable_from_branch_remote_or_tag(source, &full_head)
 }
 
 /// `worktree_removal_refusal` with the worktree path's symlink status read now, for execution.
@@ -364,21 +347,15 @@ fn observe_worktree_checks(plan: &RepoRmPlan) -> RmWorktreeChecks {
             submodules: SubmoduleState::Clear,
         };
     }
-    let dirtiness = match crate::git::git(
+    let dirtiness = match git_status::is_dirty(
         &plan.worktree_path,
-        &[
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ],
+        DirtinessMode::AllUntrackedAndSubmodules,
     ) {
-        Ok(output) if output.is_empty() => Dirtiness::Clean,
-        Ok(_) => Dirtiness::Dirty,
+        Ok(false) => Dirtiness::Clean,
+        Ok(true) => Dirtiness::Dirty,
         Err(error) => Dirtiness::Unavailable(error.to_string()),
     };
-    let submodules = match worktree_has_submodules(&plan.worktree_path) {
+    let submodules = match worktree::has_submodules(&plan.worktree_path) {
         Ok(true) => SubmoduleState::RequiresForce,
         Ok(false) => SubmoduleState::Clear,
         Err(error) => SubmoduleState::Unavailable(error.to_string()),
@@ -387,57 +364,6 @@ fn observe_worktree_checks(plan: &RepoRmPlan) -> RmWorktreeChecks {
         dirtiness,
         submodules,
     }
-}
-
-fn worktree_has_submodules(worktree: &Path) -> Result<bool> {
-    // Git refuses even an empty/leftover worktree-specific modules directory.
-    let git_dir = crate::git::git(worktree, &["rev-parse", "--absolute-git-dir"])?;
-    match std::fs::metadata(Path::new(&git_dir).join("modules")) {
-        Ok(metadata) if metadata.is_dir() => return Ok(true),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    // Inspect indexed gitlinks independently of submodule.active/ignore settings.
-    // `submodule status` can call an existing checkout uninitialized when inactive.
-    let index = crate::git::git_bytes(worktree, &["ls-files", "--stage", "-z"])?;
-    if index.is_empty() {
-        return Ok(false);
-    }
-    let records = index
-        .strip_suffix(b"\0")
-        .ok_or_else(|| anyhow::anyhow!("truncated index listing"))?;
-    for record in records.split(|byte| *byte == 0) {
-        let tab = record
-            .iter()
-            .position(|byte| *byte == b'\t')
-            .ok_or_else(|| anyhow::anyhow!("invalid index entry"))?;
-        let (fields, path) = record.split_at(tab);
-        if !fields.starts_with(b"160000 ") {
-            continue;
-        }
-        let path = &path[1..];
-        #[cfg(unix)]
-        let path = {
-            use std::os::unix::ffi::OsStrExt;
-            Path::new(std::ffi::OsStr::from_bytes(path))
-        };
-        #[cfg(not(unix))]
-        let path = Path::new(std::str::from_utf8(path)?);
-        if path.as_os_str().is_empty()
-            || !path
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-        {
-            bail!("invalid indexed submodule path");
-        }
-        match std::fs::symlink_metadata(worktree.join(path).join(".git")) {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(false)
 }
 
 fn execute_rm(prepared: PreparedRemoval, on_progress: Option<&dyn Fn(RmProgress)>) -> RmResult {
@@ -998,8 +924,8 @@ pub(super) fn delete_branch(
     }
 
     if force {
-        return match crate::git::git(&repo_plan.source, &["branch", "-D", &repo_plan.branch]) {
-            Ok(_) => RmOutcome::Success,
+        return match refs::delete_branch(&repo_plan.source, &repo_plan.branch, DeleteMode::Force) {
+            Ok(()) => RmOutcome::Success,
             Err(e) => {
                 // TOCTOU guard: branch may have been deleted between ref_exists and now
                 if let Ok(false) = crate::git::ref_exists(&repo_plan.source, &refname) {
@@ -1018,8 +944,8 @@ pub(super) fn delete_branch(
     }
 
     // Try safe delete first
-    match crate::git::git(&repo_plan.source, &["branch", "-d", &repo_plan.branch]) {
-        Ok(_) => RmOutcome::Success,
+    match refs::delete_branch(&repo_plan.source, &repo_plan.branch, DeleteMode::Safe) {
+        Ok(()) => RmOutcome::Success,
         Err(original_err) => {
             // TOCTOU guard: branch may have been deleted between ref_exists and now
             if let Ok(false) = crate::git::ref_exists(&repo_plan.source, &refname) {
@@ -1035,8 +961,8 @@ pub(super) fn delete_branch(
                 &repo_plan.base_branch,
                 repo_plan.remote.as_deref(),
             ) {
-                match crate::git::git(&repo_plan.source, &["branch", "-D", &repo_plan.branch]) {
-                    Ok(_) => RmOutcome::Success,
+                match refs::delete_branch(&repo_plan.source, &repo_plan.branch, DeleteMode::Force) {
+                    Ok(()) => RmOutcome::Success,
                     Err(e) => {
                         let msg = format!("{}: git branch -D failed: {}", repo_plan.name, e);
                         errors.push(CleanupIssue::new(
@@ -1061,11 +987,11 @@ pub(super) fn delete_branch(
 fn branch_delete_would_succeed_without_force(source: &AbsolutePath, branch: &str) -> bool {
     // `git branch -d` checks the configured upstream when one exists; otherwise
     // it falls back to HEAD. Mirror that read-only so dry-run does not mutate.
-    if let Some(upstream) = branch_upstream_ref(source, branch) {
-        return is_ancestor_of_ref(source, branch, &upstream);
+    if let Ok(Some(upstream)) = refs::branch_upstream(source, branch) {
+        return refs::is_proven_ancestor(source, branch, &upstream);
     }
 
-    is_ancestor_of_ref(source, branch, "HEAD")
+    refs::is_proven_ancestor(source, branch, "HEAD")
 }
 
 /// Check whether a branch can be safely force-deleted after `git branch -d` fails.
@@ -1086,49 +1012,25 @@ fn can_safely_force_delete(
     remote: Option<&str>,
 ) -> bool {
     // Fallback 1: branch is ancestor of base_branch (fully merged)
-    if is_ancestor_of_ref(source, branch, base_branch) {
+    if refs::is_proven_ancestor(source, branch, base_branch) {
         return true;
     }
 
     // Fallback 2: branch is ancestor of the base branch's remote-tracking ref.
     if let Some(base_upstream) = base_branch_remote_ref(source, base_branch, remote) {
-        if is_ancestor_of_ref(source, branch, &base_upstream) {
+        if refs::is_proven_ancestor(source, branch, &base_upstream) {
             return true;
         }
     }
 
     // Fallback 3: branch has upstream tracking and no unpushed commits
-    if let Some(upstream) = branch_upstream_ref(source, branch) {
-        let range = format!("{}..{}", upstream, branch);
-        if let Ok(count) = crate::git::git(source, &["rev-list", "--count", &range]) {
-            if count.trim() == "0" {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-fn branch_upstream_ref(source: &AbsolutePath, branch: &str) -> Option<String> {
-    let upstream = crate::git::git(
-        source,
-        &[
-            "for-each-ref",
-            "--format=%(upstream)",
-            &format!("refs/heads/{}", branch),
-        ],
+    let Ok(Some(upstream)) = refs::branch_upstream(source, branch) else {
+        return false;
+    };
+    matches!(
+        refs::has_no_unpushed_commits(source, branch, &upstream),
+        Ok(true)
     )
-    .ok()?;
-    if upstream.is_empty() {
-        None
-    } else {
-        Some(upstream)
-    }
-}
-
-fn is_ancestor_of_ref(source: &AbsolutePath, branch: &str, refname: &str) -> bool {
-    crate::git::git(source, &["merge-base", "--is-ancestor", branch, refname]).is_ok()
 }
 
 fn base_branch_remote_ref(
@@ -1144,35 +1046,16 @@ fn base_branch_remote_ref(
         return None;
     }
 
-    let local_base_ref = format!("refs/heads/{}", base_branch);
-    if let Ok(upstream) = crate::git::git(
-        source,
-        &["for-each-ref", "--format=%(upstream)", &local_base_ref],
-    ) {
-        if !upstream.is_empty() {
-            return Some(upstream);
-        }
+    if let Ok(Some(upstream)) = refs::branch_upstream(source, base_branch) {
+        return Some(upstream);
     }
 
-    if let Ok(refs) = crate::git::git(
-        source,
-        &["for-each-ref", "--format=%(refname)", "refs/remotes"],
-    ) {
-        let refs: Vec<&str> = refs
-            .lines()
-            .filter(|line| {
-                line.strip_prefix("refs/remotes/")
-                    .and_then(|remote_branch| remote_branch.split_once('/'))
-                    .map(|(_remote, branch)| branch == base_branch)
-                    .unwrap_or(false)
-            })
-            .collect();
-        if refs.len() == 1 {
-            return Some(refs[0].to_string());
-        }
+    let mut matching = refs::remote_tracking_refs_for(source, base_branch).ok()?;
+    if matching.len() == 1 {
+        matching.pop()
+    } else {
+        None
     }
-
-    None
 }
 
 fn remove_forest_dir(forest_dir: &std::path::Path, errors: &mut Vec<CleanupIssue>) -> bool {
@@ -4717,6 +4600,38 @@ mod tests {
     }
 
     #[test]
+    fn force_delete_fallback_requires_evidence_for_local_only_commits() {
+        let env = TestEnv::new();
+        let source = env.create_repo_with_remote("foo-api");
+        let git = |args: &[&str]| crate::git::git(&source, args).unwrap();
+        let safe = || can_safely_force_delete(&source, "topic", "main", None);
+
+        // Exercise the fallback directly. Ordinary branch deletion can succeed
+        // on its own when the topic is fully pushed.
+        git(&["checkout", "-b", "topic"]);
+        commit_file(&source, "feature.txt", "pushed", "feature");
+        git(&["push", "-u", "origin", "topic"]);
+        assert!(safe());
+        commit_file(&source, "feature.txt", "local", "follow-up");
+        assert!(!safe());
+
+        // Legacy metadata has no recorded remote. A single matching remote
+        // base is usable until a second one makes the choice ambiguous.
+        git(&["update-ref", "refs/remotes/origin/main", "topic"]);
+        assert!(safe());
+        assert!(!can_safely_force_delete(
+            &source,
+            "topic",
+            "main",
+            Some("missing")
+        ));
+        git(&["update-ref", "refs/remotes/other/main", "main"]);
+        assert!(!safe());
+        git(&["branch", "--set-upstream-to=origin/main", "main"]);
+        assert!(safe());
+    }
+
+    #[test]
     fn rm_fully_pushed_branch_succeeds_via_upstream_check() {
         let env = TestEnv::new();
         env.create_repo_with_remote("foo-api");
@@ -4737,8 +4652,7 @@ mod tests {
         commit_file(&wt_dir, "feature.txt", "feature work", "feat: add feature");
         crate::git::git(&wt_dir, &["push", "-u", "origin", branch]).unwrap();
 
-        // `git branch -d` will fail because the commit isn't merged into HEAD.
-        // But the upstream check should detect no unpushed commits, making deletion safe.
+        // Git can delete this branch against its upstream even when HEAD is behind.
         let rm_result = cmd_rm(&forest_dir, &meta, false, false, None).unwrap();
 
         assert!(

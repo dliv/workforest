@@ -29,14 +29,23 @@ and its own allowed libraries, never update-check or another feature. The
 [architecture rules](../../docs/architecture.md) own the exact allowlists,
 visibility contract and the permanent `reset -> rm` helper-sharing boundary.
 
-The [Git client](ops/src/git.rs) reads the checkout root and HEAD.
-It removes only Git's final newline from the root path. The [branch
+The private [Git client](ops/src/git.rs) owns Git argument lists and individual
+observations. Only test fixtures outside the client can use a generic runner.
+The client reads the checkout root and HEAD and fetches a specified remote.
+[Creation](ops/src/commands/new.rs) chooses the remote and fetch timing.
+[Branch and history operations](ops/src/git/refs.rs) include conditional ref
+deletion for rollback. Creation records which branches it owns and their
+starting commits. [Removal](ops/src/commands/rm.rs) decides when to try
+ordinary or forced deletion and which evidence is sufficient.
+
+To preserve whitespace, the client removes only Git's final newline
+from the checkout root path. The [branch
 state helper](ops/src/commands/branch_state.rs) verifies the exact root
 before reading HEAD, so a parent checkout cannot supply a missing branch.
 
-The private [Git worktree client](ops/src/git/worktree.rs) owns arguments
-for listing, adding, removing and pruning worktrees. Reporting and removal
-read source registrations through its ordered inventory. [Lock reporting](ops/src/lock_state.rs)
+[Worktree operations](ops/src/git/worktree.rs) list, add, remove and prune
+worktrees and check for submodules. Reporting and removal read source
+registrations through the ordered inventory. [Lock reporting](ops/src/lock_state.rs)
 indexes those records by worktree path. `ls` reuses one inventory per canonical
 source path within its invocation, including failed observations. `status` reads
 a fresh inventory per repo. [Core](core/src/plan/lock_state.rs) owns reporting
@@ -56,9 +65,10 @@ legacy preview policy. The [user contract](../../README.md#rm) describes scope,
 force overrides and the remaining race/partial-cleanup limits.
 
 Structured status uses a second, byte-preserving porcelain observation through
-the existing Git wrapper. [Protocol parsing](core/src/plan/status_protocol.rs)
-is Pure; [status operations](ops/src/commands/status.rs) own exact ref reads,
-conditional upstream config reads and pinned-commit history comparisons. Result
+the [status client](ops/src/git/status.rs). It reads exact refs and upstream
+configuration and compares pinned commits. [Protocol parsing](core/src/plan/status_protocol.rs)
+is Pure. The [status command](ops/src/commands/status.rs) chooses which
+observations to request, checks branch movement and reports availability. Result
 types and the unchanged human renderer live in [status core](core/src/plan/status.rs).
 Independent unavailable states retain partial observations. Identical upstream
 and base targets reuse their result within the invocation. No stored state,

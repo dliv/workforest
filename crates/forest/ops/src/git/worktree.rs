@@ -1,7 +1,7 @@
 //! Worktree operations against one source repository.
-use super::git;
-use anyhow::Result;
-use std::path::{Path, PathBuf};
+use super::{git_bytes, text};
+use anyhow::{bail, Result};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug)]
 pub(crate) struct WorktreeInventoryEntry {
@@ -18,7 +18,7 @@ pub(crate) enum WorktreeInventoryLock {
 
 /// Git's worktree records in listing order, including duplicate paths.
 pub(crate) fn read_worktree_inventory(source: &Path) -> Result<Vec<WorktreeInventoryEntry>> {
-    let output = git(source, &["worktree", "list", "--porcelain", "-z"])?;
+    let output = text(source, &["worktree", "list", "--porcelain", "-z"])?;
     let mut entries = Vec::new();
     for record in output.split("\0\0") {
         let mut fields = record.split('\0');
@@ -51,7 +51,7 @@ pub(crate) fn read_worktree_inventory(source: &Path) -> Result<Vec<WorktreeInven
 }
 
 pub(crate) fn add_existing(source: &Path, dest: &Path, branch: &str) -> Result<()> {
-    git(
+    text(
         source,
         &["worktree", "add", &dest.to_string_lossy(), branch],
     )
@@ -74,11 +74,11 @@ pub(crate) fn add_new_branch(
     let dest = dest.to_string_lossy();
     // Keep options before the path and commit for compatibility across Git versions.
     match tracking {
-        NewBranchTracking::GitDefault => git(
+        NewBranchTracking::GitDefault => text(
             source,
             &["worktree", "add", "-b", branch, &dest, start_commit],
         ),
-        NewBranchTracking::Disabled => git(
+        NewBranchTracking::Disabled => text(
             source,
             &[
                 "worktree",
@@ -103,13 +103,64 @@ pub(crate) enum RemoveMode {
 pub(crate) fn remove(source: &Path, dest: &Path, mode: RemoveMode) -> Result<()> {
     let dest = dest.to_string_lossy();
     match mode {
-        RemoveMode::Ordinary => git(source, &["worktree", "remove", &dest]),
-        RemoveMode::Force => git(source, &["worktree", "remove", "--force", &dest]),
+        RemoveMode::Ordinary => text(source, &["worktree", "remove", &dest]),
+        RemoveMode::Force => text(source, &["worktree", "remove", "--force", &dest]),
     }
     .map(|_| ())
 }
 
 /// Prune stale registrations immediately throughout the source repository.
 pub(crate) fn prune_now(source: &Path) -> Result<()> {
-    git(source, &["worktree", "prune", "--expire", "now"]).map(|_| ())
+    text(source, &["worktree", "prune", "--expire", "now"]).map(|_| ())
+}
+
+pub(crate) fn has_submodules(worktree: &Path) -> Result<bool> {
+    // Git refuses even an empty/leftover worktree-specific modules directory.
+    let git_dir = text(worktree, &["rev-parse", "--absolute-git-dir"])?;
+    match std::fs::metadata(Path::new(&git_dir).join("modules")) {
+        Ok(metadata) if metadata.is_dir() => return Ok(true),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    // Inspect indexed gitlinks independently of submodule.active/ignore settings.
+    // `submodule status` can call an existing checkout uninitialized when inactive.
+    let index = git_bytes(worktree, &["ls-files", "--stage", "-z"])?;
+    if index.is_empty() {
+        return Ok(false);
+    }
+    let records = index
+        .strip_suffix(b"\0")
+        .ok_or_else(|| anyhow::anyhow!("truncated index listing"))?;
+    for record in records.split(|byte| *byte == 0) {
+        let tab = record
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .ok_or_else(|| anyhow::anyhow!("invalid index entry"))?;
+        let (fields, path) = record.split_at(tab);
+        if !fields.starts_with(b"160000 ") {
+            continue;
+        }
+        let path = &path[1..];
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            Path::new(std::ffi::OsStr::from_bytes(path))
+        };
+        #[cfg(not(unix))]
+        let path = Path::new(std::str::from_utf8(path)?);
+        if path.as_os_str().is_empty()
+            || !path
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            bail!("invalid indexed submodule path");
+        }
+        match std::fs::symlink_metadata(worktree.join(path).join(".git")) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
 }
