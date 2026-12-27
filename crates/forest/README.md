@@ -44,9 +44,12 @@ state helper](ops/src/commands/branch_state.rs) verifies the exact root
 before reading HEAD, so a parent checkout cannot supply a missing branch.
 
 [Worktree operations](ops/src/git/worktree.rs) list, add, remove and prune
-worktrees and check for submodules. Reporting and removal read source
-registrations through the ordered inventory. [Lock reporting](ops/src/lock_state.rs)
-indexes those records by worktree path. `ls` reuses one inventory per canonical
+worktrees and check for submodules. For reporting, the client separates Git's
+NUL-delimited records before decoding them and preserves Unix path bytes.
+[Lock reporting](ops/src/lock_state.rs) resolves parent aliases and indexes
+the records by path. An unreadable record keeps that key unavailable even
+when another registration matches. Otherwise the last match wins.
+`ls` reuses one inventory per canonical
 source path within its invocation, including failed observations. `status` reads
 a fresh inventory per repo. [Core](core/src/plan/lock_state.rs) owns reporting
 state and rendering. The [user-facing contract](../../README.md#commands)
@@ -60,8 +63,11 @@ prepared value and keeps live refusal checks. Its content observations override
 Git's status suppression settings and inspect worktree-specific submodule
 metadata plus indexed gitlinks, independently of active/ignore configuration.
 Failed observations block ordinary removal; force retains its existing override. Batch removal refreshes each forest
-before handling it, after strict discovery. Reset keeps its distinct executor and
-legacy preview policy. The [user contract](../../README.md#rm) describes scope,
+before handling it, after strict discovery. Reset shares a per-repo
+[worktree decision](core/src/plan/reset.rs) between preview and confirmation.
+Its [executor](ops/src/commands/reset.rs) refreshes the strict observations
+for each target and continues with eligible repos after a refusal.
+The [user contract](../../README.md#rm) describes scope,
 force overrides and the remaining race/partial-cleanup limits.
 
 Structured status uses a second, byte-preserving porcelain observation through
@@ -75,7 +81,8 @@ and base targets reuse their result within the invocation. No stored state,
 fetch, worker or removal-policy dependency is introduced. The
 [user contract](../../README.md#ls-status-exec) owns field meanings and limits.
 
-Removal uses the ordered inventory records for path and branch checks during
+Removal requires a complete UTF-8 listing for its ordered inventory. It uses
+the records for path and branch checks during
 preflight and reads again during live metadata cleanup. Its lock type retains
 the optional reason for diagnostics, where core escapes control characters.
 Reset uses those removal observations with its own execution policy.

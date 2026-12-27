@@ -1,6 +1,7 @@
 //! Worktree operations against one source repository.
 use super::{git_bytes, text};
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Context, Result};
+use git_forest_core::plan::lock_state::WorktreeLockState;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug)]
@@ -16,38 +17,91 @@ pub(crate) enum WorktreeInventoryLock {
     Locked { reason: Option<String> },
 }
 
-/// Git's worktree records in listing order, including duplicate paths.
+const LIST: &[&str] = &["worktree", "list", "--porcelain", "-z"];
+
+/// Removal needs every registration in Git order, including duplicate paths.
+/// Keep decoding the entire listing before any entry can be used.
 pub(crate) fn read_worktree_inventory(source: &Path) -> Result<Vec<WorktreeInventoryEntry>> {
-    let output = text(source, &["worktree", "list", "--porcelain", "-z"])?;
-    let mut entries = Vec::new();
-    for record in output.split("\0\0") {
-        let mut fields = record.split('\0');
-        let Some(path) = fields
-            .next()
-            .and_then(|field| field.strip_prefix("worktree "))
-        else {
-            continue;
-        };
-        let mut branch_ref = None;
-        let mut lock = WorktreeInventoryLock::Unlocked;
-        for field in fields {
-            if let Some(branch) = field.strip_prefix("branch ") {
-                branch_ref = Some(branch.to_owned());
-            } else if field == "locked" {
-                lock = WorktreeInventoryLock::Locked { reason: None };
-            } else if let Some(reason) = field.strip_prefix("locked ") {
-                lock = WorktreeInventoryLock::Locked {
-                    reason: Some(reason.to_owned()),
-                };
-            }
+    Ok(text(source, LIST)?
+        .split("\0\0")
+        .filter_map(parse_entry)
+        .collect())
+}
+
+fn parse_entry(record: &str) -> Option<WorktreeInventoryEntry> {
+    let mut fields = record.split('\0');
+    let path = fields.next()?.strip_prefix("worktree ")?;
+    let mut branch_ref = None;
+    let mut lock = WorktreeInventoryLock::Unlocked;
+    for field in fields {
+        if let Some(branch) = field.strip_prefix("branch ") {
+            branch_ref = Some(branch.to_owned());
+        } else if field == "locked" {
+            lock = WorktreeInventoryLock::Locked { reason: None };
+        } else if let Some(reason) = field.strip_prefix("locked ") {
+            lock = WorktreeInventoryLock::Locked {
+                reason: Some(reason.to_owned()),
+            };
         }
-        entries.push(WorktreeInventoryEntry {
-            path: PathBuf::from(path),
-            branch_ref,
-            lock,
-        });
     }
-    Ok(entries)
+    Some(WorktreeInventoryEntry {
+        path: PathBuf::from(path),
+        branch_ref,
+        lock,
+    })
+}
+
+/// Reporting alone can tolerate an unreadable record if its exact key is known.
+pub(crate) fn read_worktree_locks(source: &Path) -> Result<Vec<(PathBuf, WorktreeLockState)>> {
+    parse_locks(&git_bytes(source, LIST)?)
+}
+
+fn parse_locks(mut bytes: &[u8]) -> Result<Vec<(PathBuf, WorktreeLockState)>> {
+    let mut locks = Vec::new();
+    while !bytes.is_empty() {
+        let end = bytes
+            .windows(2)
+            .position(|pair| pair == b"\0\0")
+            .context("truncated worktree listing")?;
+        locks.push(parse_lock_record(&bytes[..end])?);
+        bytes = &bytes[end + 2..];
+    }
+    Ok(locks)
+}
+
+fn parse_lock_record(record: &[u8]) -> Result<(PathBuf, WorktreeLockState)> {
+    // A missing separator could attach one registration's lock to another.
+    let mut fields = record.split(|&byte| byte == 0);
+    let header = fields.next().context("missing worktree header")?;
+    ensure!(
+        header.len() < record.len() && !fields.any(|f| f.starts_with(b"worktree ")),
+        "invalid worktree record boundary"
+    );
+    let (path, state) = match std::str::from_utf8(record) {
+        Ok(text) => {
+            let entry = parse_entry(text).context("missing worktree header")?;
+            let state = match entry.lock {
+                WorktreeInventoryLock::Unlocked => WorktreeLockState::Unlocked,
+                WorktreeInventoryLock::Locked { reason } => WorktreeLockState::Locked { reason },
+            };
+            (entry.path, state)
+        }
+        Err(_) => {
+            let path = header
+                .strip_prefix(b"worktree ")
+                .context("missing worktree header")?;
+            #[cfg(unix)]
+            let path = {
+                use std::os::unix::ffi::OsStrExt;
+                PathBuf::from(std::ffi::OsStr::from_bytes(path))
+            };
+            #[cfg(not(unix))]
+            let path = PathBuf::from(std::str::from_utf8(path)?);
+            (path, WorktreeLockState::Unavailable)
+        }
+    };
+    ensure!(path.is_absolute(), "invalid worktree path");
+    Ok((path, state))
 }
 
 pub(crate) fn add_existing(source: &Path, dest: &Path, branch: &str) -> Result<()> {
@@ -163,4 +217,22 @@ pub(crate) fn has_submodules(worktree: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambiguous_framing_or_identity_invalidates_the_lock_report() {
+        for listing in [
+            b"worktree /a\0detached\0".as_slice(),
+            b"worktree /a\0detached\0worktree /b\0locked\0\0",
+            b"worktree /a\0detached\0\0unknown /b\0locked \xff\0\0",
+            b"worktree relative\0detached\0\0",
+            b"worktree /a\0\0",
+        ] {
+            assert!(parse_locks(listing).is_err(), "{listing:?}");
+        }
+    }
 }

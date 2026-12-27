@@ -1,5 +1,5 @@
 //! Read-only lock observation, independent of branch and directory health.
-use crate::git::worktree::{read_worktree_inventory, WorktreeInventoryLock};
+use crate::git::worktree::read_worktree_locks;
 use git_forest_core::plan::lock_state::WorktreeLockState;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -28,16 +28,20 @@ impl WorktreeLockInventory {
 }
 
 pub(crate) fn read_lock_inventory(source: &Path) -> WorktreeLockInventory {
-    let Ok(entries) = read_worktree_inventory(source) else {
+    let Ok(entries) = read_worktree_locks(source) else {
         return WorktreeLockInventory::Unavailable;
     };
+    index_locks(entries)
+}
+
+fn index_locks(entries: Vec<(PathBuf, WorktreeLockState)>) -> WorktreeLockInventory {
     let mut states = HashMap::new();
-    for entry in entries {
-        let state = match entry.lock {
-            WorktreeInventoryLock::Unlocked => WorktreeLockState::Unlocked,
-            WorktreeInventoryLock::Locked { reason } => WorktreeLockState::Locked { reason },
-        };
-        states.insert(path_key(&entry.path), state);
+    for (path, state) in entries {
+        // Last readable registration wins only if every record for this key was readable.
+        let key = path_key(&path);
+        if states.get(&key) != Some(&WorktreeLockState::Unavailable) {
+            states.insert(key, state);
+        }
     }
     WorktreeLockInventory::Available(states)
 }
@@ -100,7 +104,7 @@ mod tests {
     }
 
     #[test]
-    fn non_utf8_lock_reason_makes_the_whole_inventory_unavailable() {
+    fn non_utf8_lock_reason_only_affects_its_own_report_but_blocks_strict_inventory() {
         let env = TestEnv::new();
         let source = env.create_repo("source");
         let healthy = env.root().join("healthy");
@@ -121,13 +125,70 @@ mod tests {
         std::fs::write(Path::new(&admin).join("locked"), b"invalid \xff reason").unwrap();
 
         assert_eq!(
-            read_worktree_inventory(&source).unwrap_err().to_string(),
+            crate::git::worktree::read_worktree_inventory(&source)
+                .unwrap_err()
+                .to_string(),
             "git output was not valid UTF-8"
         );
+        let report = read_lock_inventory(&source);
+        assert_eq!(report.state_for(&healthy), WorktreeLockState::Unlocked);
+        assert_eq!(report.state_for(&invalid), WorktreeLockState::Unavailable);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_path_bytes_do_not_alias_a_literal_replacement_character() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let env = TestEnv::new();
+        let source = env.create_repo("source");
+        let healthy = env.root().join("link\u{fffd}");
+        let sibling = env.root().join("sibling");
+        for path in [&healthy, &sibling] {
+            crate::git::git(
+                &source,
+                &["worktree", "add", "--detach", path.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        let admin = crate::git::git(&sibling, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        let invalid = env.root().join(std::ffi::OsStr::from_bytes(b"link\xff"));
+        let gitdir = invalid.join(".git");
+        std::fs::write(
+            Path::new(&admin).join("gitdir"),
+            gitdir.as_os_str().as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(Path::new(&admin).join("locked"), b"other record").unwrap();
+        assert!(crate::git::worktree::read_worktree_inventory(&source).is_err());
+
+        let report = read_lock_inventory(&source);
+        assert_eq!(report.state_for(&healthy), WorktreeLockState::Unlocked);
+        // A missing key would also report Unavailable. Verify that we retained the raw key.
+        let WorktreeLockInventory::Available(states) = report else {
+            panic!("unrelated raw path invalidated the whole source");
+        };
         assert_eq!(
-            read_lock_state(&source, &healthy),
-            WorktreeLockState::Unavailable
+            states.get(&path_key(&invalid)),
+            Some(&WorktreeLockState::Unavailable)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_duplicate_overrides_a_readable_alias_in_either_order() {
+        let env = TestEnv::new();
+        let alias = env.root().join("alias");
+        std::os::unix::fs::symlink(env.root(), &alias).unwrap();
+        let path = env.root().join("linked");
+        let valid = (path.clone(), WorktreeLockState::Unlocked);
+        let invalid = (alias.join("linked"), WorktreeLockState::Unavailable);
+        for records in [vec![valid.clone(), invalid.clone()], vec![invalid, valid]] {
+            assert_eq!(
+                index_locks(records).state_for(&path),
+                WorktreeLockState::Unavailable
+            );
+        }
     }
 
     #[cfg(unix)]

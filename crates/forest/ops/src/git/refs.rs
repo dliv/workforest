@@ -1,6 +1,7 @@
 //! Branch operations and history queries against one repository.
 use super::text;
 use anyhow::Result;
+use git_forest_core::plan::status_protocol::CommitId;
 use std::path::Path;
 
 pub(crate) fn resolve_commit(repo: &Path, start: &str) -> Result<String> {
@@ -33,7 +34,7 @@ pub(crate) fn delete_branch(repo: &Path, branch: &str, mode: DeleteMode) -> Resu
         DeleteMode::Safe => "-d",
         DeleteMode::Force => "-D",
     };
-    text(repo, &["branch", flag, branch])?;
+    text(repo, &["branch", flag, "--", branch])?;
     Ok(())
 }
 
@@ -53,11 +54,9 @@ pub(crate) fn reachable_from_branch_remote_or_tag(repo: &Path, commit: &str) -> 
     Ok(containing_refs.lines().next().is_some())
 }
 
-/// Legacy text query for removal. Structured status uses an exact, byte-framed row.
-pub(crate) fn branch_upstream(repo: &Path, branch: &str) -> Result<Option<String>> {
-    let name = format!("refs/heads/{}", branch);
-    let upstream = text(repo, &["for-each-ref", "--format=%(upstream)", &name])?;
-    Ok((!upstream.is_empty()).then_some(upstream))
+pub(crate) fn head_commit(repo: &Path) -> Option<CommitId> {
+    let id = text(repo, &["show-ref", "--verify", "--hash", "--", "HEAD"]).ok()?;
+    CommitId::parse(id.as_bytes()).ok()
 }
 
 pub(crate) fn remote_tracking_refs_for(repo: &Path, branch: &str) -> Result<Vec<String>> {
@@ -77,12 +76,25 @@ pub(crate) fn remote_tracking_refs_for(repo: &Path, branch: &str) -> Result<Vec<
 }
 
 /// A negative result or a failed query supplies no proof of ancestry.
-pub(crate) fn is_proven_ancestor(repo: &Path, branch: &str, target: &str) -> bool {
-    text(repo, &["merge-base", "--is-ancestor", branch, target]).is_ok()
+pub(crate) fn is_proven_ancestor(repo: &Path, branch: &CommitId, target: &CommitId) -> bool {
+    text(
+        repo,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            branch.as_str(),
+            target.as_str(),
+        ],
+    )
+    .is_ok()
 }
 
-pub(crate) fn has_no_unpushed_commits(repo: &Path, branch: &str, upstream: &str) -> Result<bool> {
-    let range = format!("{}..{}", upstream, branch);
-    let count = text(repo, &["rev-list", "--count", &range])?;
+pub(crate) fn has_no_unpushed_commits(
+    repo: &Path,
+    branch: &CommitId,
+    upstream: &CommitId,
+) -> Result<bool> {
+    let range = format!("{}..{}", upstream.as_str(), branch.as_str());
+    let count = text(repo, &["rev-list", "--count", &range, "--"])?;
     Ok(count.trim() == "0")
 }

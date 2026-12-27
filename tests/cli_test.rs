@@ -2232,6 +2232,127 @@ fn version_check_no_ambiguous_message() {
     );
 }
 
+#[test]
+fn cleanup_never_uses_a_tag_to_prove_a_branch_is_merged() {
+    for reset in [false, true] {
+        let (tmp, home, base) = setup_new_env();
+        bin_cmd()
+            .args(["new", "collision", "--mode", "feature", "--no-fetch"])
+            .env("HOME", &home)
+            .assert()
+            .success();
+        let forest = base.join("collision");
+        let branch = "refs/heads/testuser/collision";
+        let read_tip = ["show-ref", "--verify", "--hash", branch];
+        // Hide the unmerged source in one repo and impersonate its base in the other.
+        let cases = [
+            ("foo-api", "testuser/collision", "refs/heads/main"),
+            ("foo-web", "main", branch),
+        ];
+        let tips = cases.map(|(name, tag, target)| {
+            let wt = forest.join(name);
+            run_git(&wt, &["commit", "--allow-empty", "-m", "local only"]);
+            run_git(&wt, &["tag", tag, target]);
+            run_git(&wt, &read_tip)
+        });
+
+        for preview in [true, false] {
+            let mut cmd = bin_cmd();
+            if reset {
+                cmd.args(["reset", if preview { "--dry-run" } else { "--confirm" }]);
+            } else {
+                cmd.args(["rm", "collision"]);
+                if preview {
+                    cmd.arg("--dry-run");
+                }
+            }
+            cmd.env("HOME", &home).assert().code(1);
+            for ((name, _, _), tip) in cases.iter().zip(&tips) {
+                assert_eq!(&run_git(&tmp.path().join("src").join(name), &read_tip), tip);
+                assert_eq!(forest.join(name).is_dir(), preview || !reset);
+            }
+            assert!(forest.join(".forest-meta.toml").is_file());
+            assert!(expected_config_path(&home).is_file());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn confirmed_reset_preserves_work_blocked_by_unreadable_inventory() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (tmp, home, base) = setup_new_env();
+    bin_cmd()
+        .args(["new", "partial", "--mode", "feature", "--no-fetch"])
+        .env("HOME", &home)
+        .assert()
+        .success();
+    let forest = base.join("partial");
+    let source = tmp.path().join("src/foo-api");
+    let sibling = tmp.path().join("sibling");
+    run_git(
+        &source,
+        &["worktree", "add", "--detach", sibling.to_str().unwrap()],
+    );
+    assert!(std::process::Command::new("git")
+        .current_dir(&sibling)
+        .args(["worktree", "lock", "--reason"])
+        .arg(std::ffi::OsStr::from_bytes(b"holding \xff"))
+        .arg(".")
+        .status()
+        .unwrap()
+        .success());
+
+    let blocked = forest.join("foo-api");
+    let tracked = blocked.join("file");
+    std::fs::write(&tracked, "first").unwrap();
+    run_git(&blocked, &["add", "file"]);
+    run_git(&blocked, &["commit", "-m", "local only"]);
+    std::fs::write(&tracked, "edits").unwrap();
+    std::fs::write(blocked.join("scratch"), "untracked").unwrap();
+    let healthy = forest.join("foo-web");
+    std::fs::write(healthy.join("scratch"), "disposable").unwrap();
+    let state = tmp.path().join("state");
+    let state_file = state.join(bin_name()).join("state.toml");
+    std::fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+    std::fs::write(&state_file, inert_version_state()).unwrap();
+    let meta = forest.join(".forest-meta.toml");
+    let config = expected_config_path(&home);
+    let files = [tracked, blocked.join("scratch"), meta, config, state_file];
+    let before = files.each_ref().map(|path| std::fs::read(path).unwrap());
+    let inventory = ["worktree", "list", "--porcelain", "-z"];
+    let registrations = run_git(&source, &inventory);
+    let refs = run_git(&source, &["show-ref"]);
+    for flag in ["--dry-run", "--confirm"] {
+        let output = bin_cmd()
+            .args(["reset", flag, "--json"])
+            .env("HOME", &home)
+            .state_home(&state)
+            .assert()
+            .code(1)
+            .get_output()
+            .stdout
+            .clone();
+        let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(result["errors"][0]["code"], "worktree-refused");
+        assert!(result["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not inspect git worktree metadata"));
+        let repo = &result["forests"][0]["repos"][0];
+        assert_eq!(repo["worktree_removed"]["status"], "failed");
+        assert_eq!(repo["branch_deleted"]["status"], "skipped");
+        assert_eq!(
+            files.each_ref().map(|path| std::fs::read(path).unwrap()),
+            before
+        );
+        assert_eq!(run_git(&source, &inventory), registrations);
+        assert_eq!(run_git(&source, &["show-ref"]), refs);
+        assert_eq!(healthy.exists(), flag == "--dry-run");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn reset_refuses_a_link_in_place_of_a_managed_worktree() {
@@ -3181,9 +3302,10 @@ fn ls_reuses_source_lock_inventories_per_invocation() {
     let forest_a = base.join("locks-a");
     let forest_b = base.join("locks-b");
     run_git(&forest_a.join("foo-api"), &["worktree", "lock", "."]);
+    let reason = "second forest only éĀ\n\x1b[31m";
     run_git(
         &forest_b.join("foo-web"),
-        &["worktree", "lock", "--reason", "second forest only", "."],
+        &["worktree", "lock", "--reason", reason, "."],
     );
 
     // Aliases of the same source must reuse its observation as well.
@@ -3254,7 +3376,7 @@ fn ls_reuses_source_lock_inventories_per_invocation() {
     );
     assert_eq!(
         b["locked_worktrees"],
-        json!([{"name":"foo-web","reason":"second forest only"}])
+        json!([{"name":"foo-web","reason":reason}])
     );
     assert_eq!(a["lock_unavailable_count"], 0);
     assert_eq!(b["lock_unavailable_count"], 0);
@@ -3264,6 +3386,45 @@ fn ls_reuses_source_lock_inventories_per_invocation() {
     let (a, b) = listing();
     assert_eq!(a["locked_worktree_count"], 0);
     assert_eq!(b["locked_worktree_count"], 1);
+
+    // A bad reason affects only that registration in a shared source.
+    let admin = run_git(
+        &forest_a.join("foo-web"),
+        &["rev-parse", "--absolute-git-dir"],
+    );
+    let admin = String::from_utf8(admin).unwrap();
+    let lock = std::path::Path::new(admin.strip_suffix('\n').unwrap()).join("locked");
+    std::fs::write(&lock, b"bad \xff").unwrap();
+    let (a, b) = listing();
+    assert_eq!(a["lock_unavailable_repos"], json!(["foo-web"]));
+    assert_eq!(a["lock_unavailable_count"], 1);
+    assert_eq!(a["locked_worktree_count"], 0);
+    assert_eq!(b["lock_unavailable_count"], 0);
+    assert_eq!(b["locked_worktree_count"], 1);
+    assert_eq!(
+        b["locked_worktrees"],
+        json!([{"name":"foo-web","reason":reason}])
+    );
+
+    let web_lock = |name: &str| {
+        let output = bin_cmd()
+            .args(["status", name, "--json"])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .assert()
+            .success();
+        let status: serde_json::Value =
+            serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(status["repos"][1]["name"], "foo-web");
+        status["repos"][1]["lock_state"].clone()
+    };
+    assert_eq!(web_lock("locks-a"), json!({"type":"unavailable"}));
+    assert_eq!(
+        web_lock("locks-b"),
+        json!({"type":"locked","reason":reason})
+    );
+    std::fs::remove_file(lock).unwrap();
+    assert_eq!(web_lock("locks-a"), json!({"type":"unlocked"}));
 
     // A failed inventory is shared too, but does not poison the other source.
     let source = tmp.path().join("src/foo-web");
@@ -3283,7 +3444,7 @@ fn ls_reuses_source_lock_inventories_per_invocation() {
     assert_eq!(b["lock_unavailable_count"], 0);
     assert_eq!(
         b["locked_worktrees"],
-        json!([{"name":"foo-web","reason":"second forest only"}])
+        json!([{"name":"foo-web","reason":reason}])
     );
 }
 

@@ -744,7 +744,7 @@ pub struct BranchObservation {
     pub safe_to_force_delete: bool,
 }
 
-/// What a dry-run reads about one repo.
+/// Per-repo worktree observations. Only previews and rm preflight need branch forecasts.
 #[derive(Clone)]
 pub struct RepoDryRunObservation {
     /// Whether the worktree path is a symlink.
@@ -1106,7 +1106,7 @@ fn listed_worktree_lock(
         .map(|entry| entry.lock.clone()))
 }
 
-/// Why a dry-run cannot prove a worktree's removal from git's worktree metadata, if it cannot:
+/// Why Git's worktree metadata cannot establish that a worktree may be removed:
 /// locked metadata, metadata that still lists a missing worktree, metadata that does not list
 /// an existing one, or metadata that cannot be read. Nothing when the source repo is missing.
 pub fn worktree_metadata_refusal(
@@ -1131,7 +1131,7 @@ pub fn worktree_metadata_refusal(
                 && !matches!(repo_plan.branch_state.actual, ActualBranchState::Unknown { .. }) =>
         {
             Some(format!(
-                "{}: source repo does not list worktree metadata for {}; dry-run cannot prove removal",
+                "{}: source repo does not list worktree metadata for {}, cannot verify removal",
                 repo_plan.name,
                 repo_plan.worktree_path.display()
             ))

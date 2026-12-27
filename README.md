@@ -166,7 +166,14 @@ Dot-prefixed entries are not inherently disposable. For example, explicitly auth
 
 Inaccessible worktree bases or entries, corrupt forest metadata, or metadata staged by an interrupted removal block `rm --all` and prevent full `reset` from deleting config and state. This includes broken symlinks in the path to a base or directly inside it. Restore access before retrying.
 
-Full `reset` also refuses a symlink in place of a managed worktree. Other worktrees may still be removed. Before cleanup, `rm --json` checks that forest-root names are valid UTF-8 and `reset --json` checks all paths it needs to report.
+Full `reset` checks each worktree again on confirmation. A symlink, a locked
+registration, unreadable Git inventory or an unverifiable checkout blocks that
+repo's cleanup. A known lock on a missing worktree blocks pruning. Other repos
+may still be cleaned up. **Confirmation can discard uncommitted edits in an
+eligible worktree**, even if its branch later fails the merge check. A cleanup
+failure preserves the affected forest metadata, config and state for retry.
+
+Before cleanup, `rm --json` checks that forest-root names are valid UTF-8 and `reset --json` checks all paths it needs to report.
 
 Named `status`, `exec`, and `rm` operations ignore unreadable metadata in unrelated forest directories while still rejecting an unreadable requested forest. `ls` similarly omits metadata-free dot-prefixed directories as worktree-base administrative state, but continues to list or report dot-prefixed directories that contain valid or unreadable forest metadata.
 
@@ -190,6 +197,10 @@ repo has `lock_state` with `type` equal to `locked` (and a nullable `reason`),
 An unlocked observation requires a matching Git inventory record; a failed
 observation or absent record is unavailable. Lock metadata is independent of
 branch and directory health, so a missing worktree can still report a lock.
+If one registration contains invalid UTF-8, `ls` and `status` can still report
+other worktrees when Git's record boundaries and paths identify them reliably.
+The unreadable registration and any duplicate for that path remain unavailable.
+Removal and reset retain their stricter inventory checks.
 
 `rm` also includes the observed lock reason in its refusal message, with control
 characters escaped. A reason is explanatory text; a lock without a reason still
