@@ -190,6 +190,10 @@ repo has `lock_state` with `type` equal to `locked` (and a nullable `reason`),
 An unlocked observation requires a matching Git inventory record; a failed
 observation or absent record is unavailable. Lock metadata is independent of
 branch and directory health, so a missing worktree can still report a lock.
+If one registration contains invalid UTF-8, `ls` and `status` can still report
+other worktrees when Git's record boundaries and paths identify them reliably.
+The unreadable registration and any duplicate for that path remain unavailable.
+Removal and reset retain their stricter inventory checks.
 
 `rm` also includes the observed lock reason in its refusal message, with control
 characters escaped. A reason is explanatory text; a lock without a reason still

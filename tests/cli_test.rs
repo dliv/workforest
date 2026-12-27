@@ -3181,9 +3181,10 @@ fn ls_reuses_source_lock_inventories_per_invocation() {
     let forest_a = base.join("locks-a");
     let forest_b = base.join("locks-b");
     run_git(&forest_a.join("foo-api"), &["worktree", "lock", "."]);
+    let reason = "second forest only éĀ\n\x1b[31m";
     run_git(
         &forest_b.join("foo-web"),
-        &["worktree", "lock", "--reason", "second forest only", "."],
+        &["worktree", "lock", "--reason", reason, "."],
     );
 
     // Aliases of the same source must reuse its observation as well.
@@ -3254,7 +3255,7 @@ fn ls_reuses_source_lock_inventories_per_invocation() {
     );
     assert_eq!(
         b["locked_worktrees"],
-        json!([{"name":"foo-web","reason":"second forest only"}])
+        json!([{"name":"foo-web","reason":reason}])
     );
     assert_eq!(a["lock_unavailable_count"], 0);
     assert_eq!(b["lock_unavailable_count"], 0);
@@ -3264,6 +3265,45 @@ fn ls_reuses_source_lock_inventories_per_invocation() {
     let (a, b) = listing();
     assert_eq!(a["locked_worktree_count"], 0);
     assert_eq!(b["locked_worktree_count"], 1);
+
+    // A bad reason affects only that registration in a shared source.
+    let admin = run_git(
+        &forest_a.join("foo-web"),
+        &["rev-parse", "--absolute-git-dir"],
+    );
+    let admin = String::from_utf8(admin).unwrap();
+    let lock = std::path::Path::new(admin.strip_suffix('\n').unwrap()).join("locked");
+    std::fs::write(&lock, b"bad \xff").unwrap();
+    let (a, b) = listing();
+    assert_eq!(a["lock_unavailable_repos"], json!(["foo-web"]));
+    assert_eq!(a["lock_unavailable_count"], 1);
+    assert_eq!(a["locked_worktree_count"], 0);
+    assert_eq!(b["lock_unavailable_count"], 0);
+    assert_eq!(b["locked_worktree_count"], 1);
+    assert_eq!(
+        b["locked_worktrees"],
+        json!([{"name":"foo-web","reason":reason}])
+    );
+
+    let web_lock = |name: &str| {
+        let output = bin_cmd()
+            .args(["status", name, "--json"])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .assert()
+            .success();
+        let status: serde_json::Value =
+            serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(status["repos"][1]["name"], "foo-web");
+        status["repos"][1]["lock_state"].clone()
+    };
+    assert_eq!(web_lock("locks-a"), json!({"type":"unavailable"}));
+    assert_eq!(
+        web_lock("locks-b"),
+        json!({"type":"locked","reason":reason})
+    );
+    std::fs::remove_file(lock).unwrap();
+    assert_eq!(web_lock("locks-a"), json!({"type":"unlocked"}));
 
     // A failed inventory is shared too, but does not poison the other source.
     let source = tmp.path().join("src/foo-web");
@@ -3283,7 +3323,7 @@ fn ls_reuses_source_lock_inventories_per_invocation() {
     assert_eq!(b["lock_unavailable_count"], 0);
     assert_eq!(
         b["locked_worktrees"],
-        json!([{"name":"foo-web","reason":"second forest only"}])
+        json!([{"name":"foo-web","reason":reason}])
     );
 }
 
