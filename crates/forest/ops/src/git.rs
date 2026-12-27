@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+pub(crate) mod worktree;
 
 #[expect(
     clippy::disallowed_methods,
@@ -120,6 +122,32 @@ pub(crate) fn is_git_repository(path: &Path) -> std::io::Result<bool> {
         .stderr(Stdio::null())
         .status()?;
     Ok(status.success())
+}
+
+/// The checkout root reported by Git for a directory inside a worktree.
+pub(crate) fn worktree_root(path: &Path) -> Result<PathBuf> {
+    let output = git_bytes(path, &["rev-parse", "--show-toplevel"])?;
+    // Git appends one LF. Any preceding whitespace, even another LF, belongs to the path.
+    let root = std::str::from_utf8(&output)
+        .context("git output was not valid UTF-8")?
+        .strip_suffix('\n')
+        .context("git rev-parse --show-toplevel returned an unterminated path")?;
+    Ok(PathBuf::from(root))
+}
+
+pub(crate) enum Head {
+    Symbolic(String),
+    Detached(String),
+}
+
+/// Read HEAD, allowing an unborn branch to succeed as a symbolic ref.
+pub(crate) fn read_head(path: &Path) -> Result<Head> {
+    if let Ok(branch) = git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+        return Ok(Head::Symbolic(branch));
+    }
+
+    // Preserve the fallback on any symbolic lookup error and report the second error if it fails.
+    git(path, &["rev-parse", "HEAD"]).map(Head::Detached)
 }
 
 #[cfg(test)]

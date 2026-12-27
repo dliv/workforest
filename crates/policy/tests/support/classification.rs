@@ -86,14 +86,11 @@ pub const MODULES: &[(&str, ModuleClass)] = &[
     ("crates/forest/ops/src/config.rs", ModuleClass::Shared),
     ("crates/forest/ops/src/forest.rs", ModuleClass::Shared),
     ("crates/forest/ops/src/git.rs", ModuleClass::Shared),
+    ("crates/forest/ops/src/git/worktree.rs", ModuleClass::Shared),
     ("crates/forest/ops/src/lib.rs", ModuleClass::Shared),
     (
         "crates/forest/ops/src/testutil.rs",
         ModuleClass::TestSupport,
-    ),
-    (
-        "crates/forest/ops/src/worktree_inventory.rs",
-        ModuleClass::Shared,
     ),
     ("crates/update-check/src/lib.rs", ModuleClass::Shell),
     ("src/bin/git-forest-beta.rs", ModuleClass::Root),

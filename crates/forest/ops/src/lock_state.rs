@@ -1,5 +1,5 @@
 //! Read-only lock observation, independent of branch and directory health.
-use crate::worktree_inventory::{read_worktree_inventory, WorktreeInventoryLock};
+use crate::git::worktree::{read_worktree_inventory, WorktreeInventoryLock};
 use git_forest_core::plan::lock_state::WorktreeLockState;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

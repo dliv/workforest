@@ -29,8 +29,14 @@ and its own allowed libraries, never update-check or another feature. The
 [architecture rules](../../docs/architecture.md) own the exact allowlists,
 visibility contract and the permanent `reset -> rm` helper-sharing boundary.
 
-Reporting and removal read source registrations through the shared [worktree
-inventory reader](ops/src/worktree_inventory.rs). [Lock reporting](ops/src/lock_state.rs)
+The [Git client](ops/src/git.rs) reads the checkout root and HEAD.
+It removes only Git's final newline from the root path. The [branch
+state helper](ops/src/commands/branch_state.rs) verifies the exact root
+before reading HEAD, so a parent checkout cannot supply a missing branch.
+
+The private [Git worktree client](ops/src/git/worktree.rs) owns arguments
+for listing, adding, removing and pruning worktrees. Reporting and removal
+read source registrations through its ordered inventory. [Lock reporting](ops/src/lock_state.rs)
 indexes those records by worktree path. `ls` reuses one inventory per canonical
 source path within its invocation, including failed observations. `status` reads
 a fresh inventory per repo. [Core](core/src/plan/lock_state.rs) owns reporting

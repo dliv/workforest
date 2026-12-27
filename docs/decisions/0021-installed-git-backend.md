@@ -22,7 +22,7 @@ check to match normal Git removal.
 Use the installed `git` executable through the
 [Git wrapper](../../crates/forest/ops/src/git.rs). Keep repository observations
 typed where callers use them. The
-[worktree inventory reader](../../crates/forest/ops/src/worktree_inventory.rs)
+[worktree inventory reader](../../crates/forest/ops/src/git/worktree.rs)
 is one such boundary. Forest core owns planning and removal policy. Forest
 ops collects repository observations and coordinates execution and rollback.
 Git executes the requested repository operations.
