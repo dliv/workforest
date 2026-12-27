@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Check dispatch identity or record PR proof identity
@@ -57,7 +57,7 @@ jobs:
           VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           python3 scripts/check_release.py --candidate "$VERSION" --notes >> "$GITHUB_OUTPUT"
       - name: Upload reviewed notes
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: notes-a${{ github.run_attempt }}
           path: RELEASE_NOTES.md
@@ -73,7 +73,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - uses: Swatinem/rust-cache@v2
@@ -134,7 +134,7 @@ jobs:
           (cd dist && COPYFILE_DISABLE=1 tar czf "$NAME.tar.gz" "$NAME")
           test "$(tar -tzf "dist/$NAME.tar.gz")" = "$NAME"
           tar -xOf "dist/$NAME.tar.gz" "$NAME" | cmp - "dist/$NAME"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: archive-${{ matrix.target }}-a${{ github.run_attempt }}
           path: dist/${{ needs.validation.outputs.bin }}-${{ matrix.target }}.tar.gz
@@ -149,7 +149,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Bind exact artifact IDs and file digests
@@ -157,7 +157,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release.py manifest "$RUNNER_TEMP/manifest.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: github.event_name == 'workflow_dispatch'
         with:
           name: manifest-a${{ github.run_attempt }}
