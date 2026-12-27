@@ -5,10 +5,10 @@ use super::rm::{self, CleanupIssue, CleanupIssueCode, RepoRmPlan, RmOutcome};
 use crate::forest::{dedupe_discovered_forests, discover_forests_with_dirs};
 use crate::git::worktree::{self, RemoveMode};
 use git_forest_core::plan::reset::{
-    decide_reset_plan, plan_to_confirm_required, plan_to_dry_run, refuse_reset_symlink,
-    repo_reset_entry, root_refused, BaseScanFailure, ConfigObservation, DiscoveryObservation,
-    FileResetEntry, ForestObservation, ForestResetEntry, ResetFilesObservation, ResetObservation,
-    ResetPlan,
+    decide_reset_plan, decide_reset_worktree, plan_to_confirm_required, plan_to_dry_run,
+    repo_reset_entry, reset_worktree_missing, reset_worktree_refused, root_refused,
+    BaseScanFailure, ConfigObservation, DiscoveryObservation, FileResetEntry, ForestObservation,
+    ForestResetEntry, ResetFilesObservation, ResetObservation, ResetPlan, ResetWorktreeAction,
 };
 pub use git_forest_core::plan::reset::{format_reset_human, format_reset_summary, ResetResult};
 
@@ -280,30 +280,27 @@ fn execute_reset(
 }
 
 fn remove_reset_worktree(repo: &RepoRmPlan, errors: &mut Vec<CleanupIssue>) -> (RmOutcome, bool) {
-    // Git may follow a replacement link during forced removal. Check the leaf
-    // again here even when a preview previously observed a real checkout.
-    match repo.worktree_path.symlink_metadata() {
-        Ok(metadata) if metadata.is_symlink() => return refuse_reset_symlink(repo, errors),
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            let message = format!(
-                "{}: could not inspect worktree before reset: {e}",
-                repo.name
-            );
-            errors.push(CleanupIssue::new(
-                CleanupIssueCode::WorktreeRefused,
-                message.clone(),
-            ));
-            return (RmOutcome::Failed { error: message }, false);
-        }
-        _ => {}
+    let observed = rm::observe_worktree(&repo.worktree_path, &repo.source, repo.source_exists);
+    let missing = match decide_reset_worktree(repo, &observed) {
+        ResetWorktreeAction::Refuse(message) => return reset_worktree_refused(message, errors),
+        ResetWorktreeAction::Remove => false,
+        ResetWorktreeAction::Missing => true,
+    };
+    if let Err(message) = verify_reset_checkout(repo) {
+        return reset_worktree_refused(message, errors);
     }
-    if !repo.worktree_exists {
+    if missing {
         return remove_missing_reset_worktree(repo, errors);
     }
 
     match worktree::remove(&repo.source, &repo.worktree_path, RemoveMode::Force) {
         Ok(()) => (RmOutcome::Success, true),
-        Err(_e) if repo.worktree_path.symlink_metadata().is_err() => {
+        Err(_)
+            if repo
+                .worktree_path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
             remove_missing_reset_worktree(repo, errors)
         }
         Err(e) => {
@@ -321,24 +318,41 @@ fn remove_reset_worktree(repo: &RepoRmPlan, errors: &mut Vec<CleanupIssue>) -> (
     }
 }
 
+/// Refuse changed inputs, including a new directory at a previously missing
+/// checkout. Git can follow links, so inspect the leaf again after Git reads.
+fn verify_reset_checkout(repo: &RepoRmPlan) -> Result<(), String> {
+    if repo.source.is_dir() != repo.source_exists || !rm::checkout_matches_plan(repo) {
+        return Err(format!(
+            "{}: source or checkout changed during reset",
+            repo.name
+        ));
+    }
+    match repo.worktree_path.symlink_metadata() {
+        Ok(metadata) if !metadata.is_symlink() && repo.worktree_exists => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !repo.worktree_exists => Ok(()),
+        Err(e) => Err(format!(
+            "{}: could not inspect worktree before reset: {e}",
+            repo.name
+        )),
+        Ok(_) => Err(format!("{}: worktree path changed during reset", repo.name)),
+    }
+}
+
 fn remove_missing_reset_worktree(
     repo: &RepoRmPlan,
     errors: &mut Vec<CleanupIssue>,
 ) -> (RmOutcome, bool) {
-    if let Some(msg) = rm::stale_missing_worktree_metadata_error(repo, true) {
-        errors.push(CleanupIssue::new(
-            CleanupIssueCode::WorktreeMetadataStale,
-            msg.clone(),
-        ));
-        return (RmOutcome::Failed { error: msg }, false);
+    match rm::cleanup_missing_worktree_metadata(repo, true) {
+        Ok(()) => reset_worktree_missing(),
+        Err(rm::MissingWorktreeError::Refused(msg)) => reset_worktree_refused(msg, errors),
+        Err(rm::MissingWorktreeError::Stale(msg)) => {
+            errors.push(CleanupIssue::new(
+                CleanupIssueCode::WorktreeMetadataStale,
+                msg.clone(),
+            ));
+            (RmOutcome::Failed { error: msg }, false)
+        }
     }
-
-    (
-        RmOutcome::Skipped {
-            reason: "worktree already missing".to_string(),
-        },
-        true,
-    )
 }
 
 fn delete_file(path: &Path, errors: &mut Vec<CleanupIssue>) -> bool {
@@ -2181,6 +2195,46 @@ name = "repo-dangling"
     }
 
     #[test]
+    fn confirmed_reset_keeps_a_directory_that_appears_after_planning() {
+        use crate::commands::new::{cmd_new, NewInputs};
+        use crate::testutil::TestEnv;
+        use git_forest_core::meta::{ForestMode, META_FILENAME};
+
+        let env = TestEnv::new();
+        let repo = env.create_repo_with_remote("repo");
+        let base = env.worktree_base();
+        let root = base.parent().unwrap();
+        write_reset_config(root, &base, &repo, "repo");
+        cmd_new(
+            NewInputs {
+                name: "reappeared".to_string(),
+                mode: ForestMode::Feature,
+                branch_override: None,
+                repo_branches: vec![],
+                no_fetch: true,
+                dry_run: false,
+            },
+            &env.default_template(&["repo"]),
+        )
+        .unwrap();
+        let forest = base.join("reappeared");
+        let worktree = forest.join("repo");
+        crate::git::git(&repo, &["worktree", "remove", worktree.to_str().unwrap()]).unwrap();
+        let plan = plan_reset(false, ResetRun::Confirmed, reset_paths(root)).unwrap();
+        assert!(!plan.forests[0].repos[0].worktree_exists);
+        let refs = crate::git::git(&repo, &["show-ref"]).unwrap();
+
+        std::fs::create_dir(&worktree).unwrap();
+        let scratch = worktree.join("scratch");
+        std::fs::write(&scratch, "new work").unwrap();
+        let result = execute_reset(&plan, chrono::Utc::now(), None);
+        assert_eq!(result.errors[0].code, CleanupIssueCode::WorktreeRefused);
+        assert_eq!(std::fs::read_to_string(scratch).unwrap(), "new work");
+        assert_eq!(crate::git::git(&repo, &["show-ref"]).unwrap(), refs);
+        assert!(forest.join(META_FILENAME).is_file());
+    }
+
+    #[test]
     fn confirmed_reset_preserves_present_locked_worktree() {
         use crate::commands::new::{cmd_new, NewInputs};
         use crate::testutil::TestEnv;
@@ -2205,29 +2259,40 @@ name = "repo-dangling"
         let base = env.worktree_base();
         let forest_dir = base.join("reset-locked");
         let worktree = forest_dir.join("repo");
-        crate::git::git(&repo, &["worktree", "lock", &worktree.to_string_lossy()]).unwrap();
         let inventory_args = ["worktree", "list", "--porcelain", "-z"];
-        let inventory_before = crate::git::git(&repo, &inventory_args).unwrap();
         let metadata = forest_dir.join(META_FILENAME);
         let metadata_before = std::fs::read(&metadata).unwrap();
         let tmp_root = base.parent().unwrap();
         write_reset_config(tmp_root, &base, &repo, "repo");
 
+        // A lock taken after discovery must be observed before removal.
+        let inventory_before = std::cell::OnceCell::new();
         let result = cmd_reset(
             true,
             false,
             false,
             reset_paths(tmp_root),
             chrono::Utc::now(),
-            None,
+            Some(&|event| {
+                if let ResetProgress::ForestStarting { .. } = event {
+                    crate::git::git(
+                        &worktree,
+                        &["worktree", "lock", "--reason", "keep\nedits", "."],
+                    )
+                    .unwrap();
+                    inventory_before
+                        .set(crate::git::git(&repo, &inventory_args).unwrap())
+                        .unwrap();
+                }
+            }),
         )
         .unwrap();
 
         assert!(
             result.errors.iter().any(|issue| {
-                issue.code == CleanupIssueCode::WorktreeRemoveFailed
-                    && issue.message.contains("git worktree remove --force ")
-                    && issue.message.contains("stderr:")
+                issue.code == CleanupIssueCode::WorktreeRefused
+                    && issue.message.contains("locked")
+                    && issue.message.contains(r"keep\nedits")
             }),
             "{:?}",
             result.errors
@@ -2236,7 +2301,7 @@ name = "repo-dangling"
         assert!(worktree.is_dir());
         assert_eq!(
             crate::git::git(&repo, &inventory_args).unwrap(),
-            inventory_before
+            inventory_before.into_inner().unwrap()
         );
         assert_eq!(std::fs::read(metadata).unwrap(), metadata_before);
     }
@@ -2272,6 +2337,17 @@ name = "repo-dangling"
         std::fs::remove_dir_all(&worktree).unwrap();
 
         let tmp_root = base.parent().unwrap();
+        // A source-wide prune would silently discard this unrelated registration.
+        let other = tmp_root.join("other");
+        crate::git::git(
+            &repo,
+            &["worktree", "add", "--detach", other.to_str().unwrap()],
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+        let inventory = ["worktree", "list", "--porcelain", "-z"];
+        let before = crate::git::git(&repo, &inventory).unwrap();
+        assert!(before.contains(other.to_str().unwrap()));
         write_reset_config(tmp_root, &base, &repo, "repo-locked-missing");
         let config_file = tmp_root.join("config").join(APP_NAME).join("config.toml");
 
@@ -2284,10 +2360,10 @@ name = "repo-dangling"
             None,
         )
         .unwrap();
+        assert_eq!(crate::git::git(&repo, &inventory).unwrap(), before);
         assert!(
-            rm::legacy_error_lines(&result.errors).iter().any(|error| {
-                error.contains("metadata still lists missing worktree")
-                    || error.contains("failed to prune stale missing worktree metadata")
+            result.errors.iter().any(|issue| {
+                issue.code == CleanupIssueCode::WorktreeRefused && issue.message.contains("locked")
             }),
             "{:?}",
             result.errors
@@ -2295,13 +2371,49 @@ name = "repo-dangling"
         assert!(!result.forests[0].removed);
         assert!(
             forest_dir.exists(),
-            "forest metadata should remain after stale metadata failure"
+            "forest metadata should remain after a lock refusal"
         );
         assert!(config_file.exists(), "config should remain for retry");
         assert!(matches!(
             result.forests[0].repos[0].worktree_removed,
             RmOutcome::Failed { .. }
         ));
+
+        // A lock arriving between the decision and the prune must also block cleanup.
+        crate::git::git(&repo, &["worktree", "unlock", &worktree_str]).unwrap();
+        let plan = plan_reset(false, ResetRun::Confirmed, reset_paths(tmp_root)).unwrap();
+        let target = &plan.forests[0].repos[0];
+        let observed =
+            rm::observe_worktree(&target.worktree_path, &target.source, target.source_exists);
+        assert!(matches!(
+            decide_reset_worktree(target, &observed),
+            ResetWorktreeAction::Missing
+        ));
+        crate::git::git(&repo, &["worktree", "lock", &worktree_str]).unwrap();
+        let mut errors = Vec::new();
+        let (outcome, succeeded) = remove_missing_reset_worktree(target, &mut errors);
+        assert!(!succeeded);
+        assert!(matches!(outcome, RmOutcome::Failed { .. }));
+        assert_eq!(errors[0].code, CleanupIssueCode::WorktreeRefused);
+        assert!(errors[0].message.contains("locked"));
+        assert_eq!(crate::git::git(&repo, &inventory).unwrap(), before);
+
+        // Once the target is unlocked, its stale registration can be pruned.
+        crate::git::git(&repo, &["worktree", "unlock", &worktree_str]).unwrap();
+        let retry = cmd_reset(
+            true,
+            false,
+            false,
+            reset_paths(tmp_root),
+            chrono::Utc::now(),
+            None,
+        )
+        .unwrap();
+        assert!(retry.errors.is_empty(), "{:?}", retry.errors);
+        assert!(retry.forests[0].removed);
+        assert!(!crate::git::git(&repo, &inventory)
+            .unwrap()
+            .contains("reset-locked-missing"));
     }
 
     #[test]

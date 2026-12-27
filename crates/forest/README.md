@@ -63,8 +63,11 @@ prepared value and keeps live refusal checks. Its content observations override
 Git's status suppression settings and inspect worktree-specific submodule
 metadata plus indexed gitlinks, independently of active/ignore configuration.
 Failed observations block ordinary removal; force retains its existing override. Batch removal refreshes each forest
-before handling it, after strict discovery. Reset keeps its distinct executor and
-legacy preview policy. The [user contract](../../README.md#rm) describes scope,
+before handling it, after strict discovery. Reset shares a per-repo
+[worktree decision](core/src/plan/reset.rs) between preview and confirmation.
+Its [executor](ops/src/commands/reset.rs) refreshes the strict observations
+for each target and continues with eligible repos after a refusal.
+The [user contract](../../README.md#rm) describes scope,
 force overrides and the remaining race/partial-cleanup limits.
 
 Structured status uses a second, byte-preserving porcelain observation through

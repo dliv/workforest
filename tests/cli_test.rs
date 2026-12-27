@@ -2279,6 +2279,82 @@ fn cleanup_never_uses_a_tag_to_prove_a_branch_is_merged() {
 
 #[cfg(unix)]
 #[test]
+fn confirmed_reset_preserves_work_blocked_by_unreadable_inventory() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (tmp, home, base) = setup_new_env();
+    bin_cmd()
+        .args(["new", "partial", "--mode", "feature", "--no-fetch"])
+        .env("HOME", &home)
+        .assert()
+        .success();
+    let forest = base.join("partial");
+    let source = tmp.path().join("src/foo-api");
+    let sibling = tmp.path().join("sibling");
+    run_git(
+        &source,
+        &["worktree", "add", "--detach", sibling.to_str().unwrap()],
+    );
+    assert!(std::process::Command::new("git")
+        .current_dir(&sibling)
+        .args(["worktree", "lock", "--reason"])
+        .arg(std::ffi::OsStr::from_bytes(b"holding \xff"))
+        .arg(".")
+        .status()
+        .unwrap()
+        .success());
+
+    let blocked = forest.join("foo-api");
+    let tracked = blocked.join("file");
+    std::fs::write(&tracked, "first").unwrap();
+    run_git(&blocked, &["add", "file"]);
+    run_git(&blocked, &["commit", "-m", "local only"]);
+    std::fs::write(&tracked, "edits").unwrap();
+    std::fs::write(blocked.join("scratch"), "untracked").unwrap();
+    let healthy = forest.join("foo-web");
+    std::fs::write(healthy.join("scratch"), "disposable").unwrap();
+    let state = tmp.path().join("state");
+    let state_file = state.join(bin_name()).join("state.toml");
+    std::fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+    std::fs::write(&state_file, inert_version_state()).unwrap();
+    let meta = forest.join(".forest-meta.toml");
+    let config = expected_config_path(&home);
+    let files = [tracked, blocked.join("scratch"), meta, config, state_file];
+    let before = files.each_ref().map(|path| std::fs::read(path).unwrap());
+    let inventory = ["worktree", "list", "--porcelain", "-z"];
+    let registrations = run_git(&source, &inventory);
+    let refs = run_git(&source, &["show-ref"]);
+    for flag in ["--dry-run", "--confirm"] {
+        let output = bin_cmd()
+            .args(["reset", flag, "--json"])
+            .env("HOME", &home)
+            .state_home(&state)
+            .assert()
+            .code(1)
+            .get_output()
+            .stdout
+            .clone();
+        let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(result["errors"][0]["code"], "worktree-refused");
+        assert!(result["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not inspect git worktree metadata"));
+        let repo = &result["forests"][0]["repos"][0];
+        assert_eq!(repo["worktree_removed"]["status"], "failed");
+        assert_eq!(repo["branch_deleted"]["status"], "skipped");
+        assert_eq!(
+            files.each_ref().map(|path| std::fs::read(path).unwrap()),
+            before
+        );
+        assert_eq!(run_git(&source, &inventory), registrations);
+        assert_eq!(run_git(&source, &["show-ref"]), refs);
+        assert_eq!(healthy.exists(), flag == "--dry-run");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn reset_refuses_a_link_in_place_of_a_managed_worktree() {
     let (tmp, home, base) = setup_new_env();
     bin_cmd()

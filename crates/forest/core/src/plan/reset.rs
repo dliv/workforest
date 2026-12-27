@@ -222,15 +222,60 @@ impl ResetPlan {
     }
 }
 
-/// A managed symlink cannot authorize removal of its target, in either preview or execution.
-pub fn refuse_reset_symlink(
+pub enum ResetWorktreeAction {
+    Remove,
+    Missing,
+    Refuse(String),
+}
+
+/// Preview and confirmation use the same decision per repo. Reset permits dirty
+/// checkouts, but a blocked worktree must never authorize removal or a prune.
+pub fn decide_reset_worktree(
     repo: &RepoRmPlan,
+    observed: &RepoDryRunObservation,
+) -> ResetWorktreeAction {
+    if observed.worktree_is_symlink {
+        return ResetWorktreeAction::Refuse(format!(
+            "{}: reset refused because the worktree path is a symlink",
+            repo.name
+        ));
+    }
+    if repo.source_exists {
+        if observed.worktrees.is_none() {
+            return ResetWorktreeAction::Refuse(format!(
+                "{}: git worktree metadata unavailable",
+                repo.name
+            ));
+        }
+        if let Some(msg) = worktree_metadata_refusal(repo, true, observed) {
+            return ResetWorktreeAction::Refuse(msg);
+        }
+    } else if repo.worktree_exists {
+        return ResetWorktreeAction::Refuse(format!(
+            "{}: source repo missing, cannot verify worktree removal",
+            repo.name
+        ));
+    }
+    if !repo.worktree_exists {
+        return ResetWorktreeAction::Missing;
+    }
+    match repo.branch_state.actual {
+        ActualBranchState::Unknown { .. } | ActualBranchState::MissingWorktree => {
+            ResetWorktreeAction::Refuse(format!(
+                "{}: branch lookup failed, cannot verify worktree removal",
+                repo.name
+            ))
+        }
+        ActualBranchState::Branch { .. } | ActualBranchState::Detached { .. } => {
+            ResetWorktreeAction::Remove
+        }
+    }
+}
+
+pub fn reset_worktree_refused(
+    message: String,
     errors: &mut Vec<CleanupIssue>,
 ) -> (RmOutcome, bool) {
-    let message = format!(
-        "{}: reset refused because the worktree path is a symlink",
-        repo.name
-    );
     errors.push(CleanupIssue::new(
         CleanupIssueCode::WorktreeRefused,
         message.clone(),
@@ -238,67 +283,13 @@ pub fn refuse_reset_symlink(
     (RmOutcome::Failed { error: message }, false)
 }
 
-/// The previewed outcome of removing one repo's worktree, from what a dry-run observed of it.
-/// Refusals are appended to `errors`.
-fn plan_reset_worktree_outcome(
-    repo: &RepoRmPlan,
-    observed: &RepoDryRunObservation,
-    errors: &mut Vec<CleanupIssue>,
-) -> (RmOutcome, bool) {
-    if observed.worktree_is_symlink {
-        return refuse_reset_symlink(repo, errors);
-    }
-    if !repo.worktree_exists {
-        if repo.source_exists {
-            if let Some(msg) = worktree_metadata_refusal(repo, true, observed) {
-                errors.push(CleanupIssue::new(
-                    CleanupIssueCode::WorktreeRefused,
-                    msg.clone(),
-                ));
-                return (RmOutcome::Failed { error: msg }, false);
-            }
-        }
-        return (
-            RmOutcome::Skipped {
-                reason: "worktree already missing".to_string(),
-            },
-            true,
-        );
-    }
-
-    if !repo.source_exists {
-        let msg = format!(
-            "{}: source repo missing; dry-run cannot prove worktree removal",
-            repo.name
-        );
-        errors.push(CleanupIssue::new(
-            CleanupIssueCode::WorktreeRefused,
-            msg.clone(),
-        ));
-        return (RmOutcome::Failed { error: msg }, false);
-    }
-
-    if let Some(msg) = worktree_metadata_refusal(repo, true, observed) {
-        errors.push(CleanupIssue::new(
-            CleanupIssueCode::WorktreeRefused,
-            msg.clone(),
-        ));
-        return (RmOutcome::Failed { error: msg }, false);
-    }
-
-    if matches!(repo.branch_state.actual, ActualBranchState::Unknown { .. }) {
-        let msg = format!(
-            "{}: branch lookup failed; dry-run cannot prove worktree removal",
-            repo.name
-        );
-        errors.push(CleanupIssue::new(
-            CleanupIssueCode::WorktreeRefused,
-            msg.clone(),
-        ));
-        return (RmOutcome::Failed { error: msg }, false);
-    }
-
-    (RmOutcome::Success, true)
+pub fn reset_worktree_missing() -> (RmOutcome, bool) {
+    (
+        RmOutcome::Skipped {
+            reason: "worktree already missing".to_string(),
+        },
+        true,
+    )
 }
 
 pub fn repo_reset_entry(
@@ -349,7 +340,13 @@ pub fn plan_to_dry_run(plan: &ResetPlan) -> ResetResult {
                     .zip(&dry_run.repos)
                     .map(|(repo, observed)| {
                         let (worktree_removed, wt_succeeded) =
-                            plan_reset_worktree_outcome(repo, observed, &mut errors);
+                            match decide_reset_worktree(repo, observed) {
+                                ResetWorktreeAction::Remove => (RmOutcome::Success, true),
+                                ResetWorktreeAction::Missing => reset_worktree_missing(),
+                                ResetWorktreeAction::Refuse(msg) => {
+                                    reset_worktree_refused(msg, &mut errors)
+                                }
+                            };
                         let branch_deleted = forecast_branch_delete(
                             repo,
                             false,

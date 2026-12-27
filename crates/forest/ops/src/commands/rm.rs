@@ -195,26 +195,42 @@ fn observe_repo_dry_run(
     repo: &RepoMeta,
     source_exists: bool,
 ) -> RepoDryRunObservation {
+    let mut observed = observe_worktree(worktree_path, &repo.source, source_exists);
+    observed.branch = (repo.branch_created && source_exists).then(|| BranchObservation {
+        exists: crate::git::ref_exists(&repo.source, &format!("refs/heads/{}", repo.branch))
+            .map_err(|error| error.to_string()),
+        deletes_without_force: branch_delete_would_succeed_without_force(
+            &repo.source,
+            &repo.branch,
+        ),
+        safe_to_force_delete: force_delete_proof(
+            &repo.source,
+            &repo.branch,
+            &repo.base_branch,
+            repo.remote.as_deref(),
+        )
+        .is_some(),
+    });
+    observed
+}
+
+/// A confirmed reset also needs the strict inventory, but never a forecast of
+/// branch deletion. Git will decide the latter after successful cleanup.
+pub(super) fn observe_worktree(
+    worktree_path: &Path,
+    source: &Path,
+    source_exists: bool,
+) -> RepoDryRunObservation {
     RepoDryRunObservation {
         worktree_is_symlink: path_is_symlink(worktree_path),
         worktree_canonical: canonicalize_existing_or_parent(worktree_path),
-        worktrees: source_exists.then(|| observed_worktrees(&repo.source)),
-        branch: (repo.branch_created && source_exists).then(|| BranchObservation {
-            exists: crate::git::ref_exists(&repo.source, &format!("refs/heads/{}", repo.branch))
-                .map_err(|error| error.to_string()),
-            deletes_without_force: branch_delete_would_succeed_without_force(
-                &repo.source,
-                &repo.branch,
-            ),
-            safe_to_force_delete: force_delete_proof(
-                &repo.source,
-                &repo.branch,
-                &repo.base_branch,
-                repo.remote.as_deref(),
-            )
-            .is_some(),
-        }),
+        worktrees: source_exists.then(|| observed_worktrees(source)),
+        branch: None,
     }
+}
+
+pub(super) fn checkout_matches_plan(repo: &RepoRmPlan) -> bool {
+    read_branch_state(&repo.worktree_path, &repo.branch) == repo.branch_state
 }
 
 /// The source repo's worktree listing with each listed path's canonical form.
@@ -550,7 +566,9 @@ fn remove_worktree(
     errors: &mut Vec<CleanupIssue>,
 ) -> (RmOutcome, bool) {
     if !repo_plan.worktree_exists {
-        if let Some(msg) = stale_missing_worktree_metadata_error(repo_plan, force) {
+        if let Err(MissingWorktreeError::Refused(msg) | MissingWorktreeError::Stale(msg)) =
+            cleanup_missing_worktree_metadata(repo_plan, force)
+        {
             errors.push(CleanupIssue::new(
                 CleanupIssueCode::WorktreeMetadataStale,
                 msg.clone(),
@@ -629,30 +647,43 @@ fn remove_worktree(
     }
 }
 
-pub(super) fn stale_missing_worktree_metadata_error(
+pub(super) enum MissingWorktreeError {
+    Refused(String),
+    Stale(String),
+}
+
+pub(super) fn cleanup_missing_worktree_metadata(
     repo_plan: &RepoRmPlan,
     force: bool,
-) -> Option<String> {
+) -> Result<(), MissingWorktreeError> {
+    use MissingWorktreeError::{Refused, Stale};
+
     if !repo_plan.source_exists {
-        return None;
+        return Ok(());
     }
 
     let target_canonical = canonicalize_existing_or_parent(&repo_plan.worktree_path);
     match worktree_metadata_for_path(repo_plan, target_canonical.as_deref()) {
-        Ok(Some(_)) if force => prune_stale_worktree_metadata(repo_plan).err(),
-        Ok(Some(_)) => Some(format!(
+        // Prune operates on the whole source. Even if Git keeps the locked
+        // entry it can discard unrelated registrations before we report failure.
+        Ok(Some(metadata)) if force && metadata.lock.is_locked() => Err(Refused(format!(
+            "{}: refusing to prune because git worktree metadata is {}",
+            repo_plan.name, metadata.lock.description()
+        ))),
+        Ok(Some(_)) if force => prune_stale_worktree_metadata(repo_plan).map_err(Stale),
+        Ok(Some(_)) => Err(Stale(format!(
             "{}: source repo still lists missing worktree metadata for {}; run `git -C {} worktree prune` or retry with `git forest rm --force`",
             repo_plan.name,
             repo_plan.worktree_path.display(),
             repo_plan.source
-        )),
-        Ok(None) => None,
-        Err(e) if force => Some(format!(
+        ))),
+        Ok(None) => Ok(()),
+        Err(e) if force => Err(Refused(format!(
             "{}: could not inspect git worktree metadata before missing-worktree cleanup: {}",
             repo_plan.name,
             compact_git_error(&e)
-        )),
-        Err(_) => None,
+        ))),
+        Err(_) => Ok(()),
     }
 }
 
