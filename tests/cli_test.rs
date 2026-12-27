@@ -2232,6 +2232,51 @@ fn version_check_no_ambiguous_message() {
     );
 }
 
+#[test]
+fn cleanup_never_uses_a_tag_to_prove_a_branch_is_merged() {
+    for reset in [false, true] {
+        let (tmp, home, base) = setup_new_env();
+        bin_cmd()
+            .args(["new", "collision", "--mode", "feature", "--no-fetch"])
+            .env("HOME", &home)
+            .assert()
+            .success();
+        let forest = base.join("collision");
+        let branch = "refs/heads/testuser/collision";
+        let read_tip = ["show-ref", "--verify", "--hash", branch];
+        // Hide the unmerged source in one repo and impersonate its base in the other.
+        let cases = [
+            ("foo-api", "testuser/collision", "refs/heads/main"),
+            ("foo-web", "main", branch),
+        ];
+        let tips = cases.map(|(name, tag, target)| {
+            let wt = forest.join(name);
+            run_git(&wt, &["commit", "--allow-empty", "-m", "local only"]);
+            run_git(&wt, &["tag", tag, target]);
+            run_git(&wt, &read_tip)
+        });
+
+        for preview in [true, false] {
+            let mut cmd = bin_cmd();
+            if reset {
+                cmd.args(["reset", if preview { "--dry-run" } else { "--confirm" }]);
+            } else {
+                cmd.args(["rm", "collision"]);
+                if preview {
+                    cmd.arg("--dry-run");
+                }
+            }
+            cmd.env("HOME", &home).assert().code(1);
+            for ((name, _, _), tip) in cases.iter().zip(&tips) {
+                assert_eq!(&run_git(&tmp.path().join("src").join(name), &read_tip), tip);
+                assert_eq!(forest.join(name).is_dir(), preview || !reset);
+            }
+            assert!(forest.join(".forest-meta.toml").is_file());
+            assert!(expected_config_path(&home).is_file());
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn reset_refuses_a_link_in_place_of_a_managed_worktree() {

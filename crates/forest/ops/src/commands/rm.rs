@@ -27,6 +27,7 @@ pub use git_forest_core::plan::rm::{
     RepoRmPlan, RepoRmResult, RmAllProgress, RmAllResult, RmOptions, RmOutcome, RmPlan, RmProgress,
     RmResult,
 };
+use git_forest_core::plan::status_protocol::CommitId;
 
 // --- Planning (read-only) ---
 
@@ -205,12 +206,13 @@ fn observe_repo_dry_run(
                 &repo.source,
                 &repo.branch,
             ),
-            safe_to_force_delete: can_safely_force_delete(
+            safe_to_force_delete: force_delete_proof(
                 &repo.source,
                 &repo.branch,
                 &repo.base_branch,
                 repo.remote.as_deref(),
-            ),
+            )
+            .is_some(),
         }),
     }
 }
@@ -955,12 +957,14 @@ pub(super) fn delete_branch(
             }
             // -d failed — check if the branch was merged via a different mechanism
             // (e.g. fully merged but HEAD isn't on base, or fully pushed to upstream)
-            if can_safely_force_delete(
+            if force_delete_proof(
                 &repo_plan.source,
                 &repo_plan.branch,
                 &repo_plan.base_branch,
                 repo_plan.remote.as_deref(),
-            ) {
+            )
+            .is_some_and(|proof| proof.still_current(&repo_plan.source))
+            {
                 match refs::delete_branch(&repo_plan.source, &repo_plan.branch, DeleteMode::Force) {
                     Ok(()) => RmOutcome::Success,
                     Err(e) => {
@@ -987,50 +991,70 @@ pub(super) fn delete_branch(
 fn branch_delete_would_succeed_without_force(source: &AbsolutePath, branch: &str) -> bool {
     // `git branch -d` checks the configured upstream when one exists; otherwise
     // it falls back to HEAD. Mirror that read-only so dry-run does not mutate.
-    if let Ok(Some(upstream)) = refs::branch_upstream(source, branch) {
-        return refs::is_proven_ancestor(source, branch, &upstream);
-    }
-
-    refs::is_proven_ancestor(source, branch, "HEAD")
+    let Ok(Some(row)) = git_status::upstream_row(source, branch) else {
+        return false;
+    };
+    let target = if row.detail.is_empty() {
+        refs::head_commit(source)
+    } else {
+        branch_tip(source, &row.detail)
+    };
+    target.is_some_and(|tip| refs::is_proven_ancestor(source, &row.id, &tip))
 }
 
-/// Check whether a branch can be safely force-deleted after `git branch -d` fails.
-///
-/// Three checks, tried in order:
-/// 1. `git merge-base --is-ancestor <branch> <base_branch>` — the branch is fully
-///    merged into the base branch (catches cases where `-d` failed due to HEAD position).
-/// 2. `git merge-base --is-ancestor <branch> <remote>/<base_branch>` — the branch
-///    is fully merged into the recorded base remote, even if local base is stale.
-/// 3. The branch has an upstream and all local commits are pushed to it
-///    (`git rev-list --count <upstream>..<branch>` == 0). This proves no local-only
-///    commits exist, making deletion safe even when the remote branch was squash-merged
-///    and then deleted.
-fn can_safely_force_delete(
+/// Even a fully qualified revision can resolve to a tag if the intended ref is absent.
+/// Read the exact ref row and give history queries only the commit ID.
+fn branch_tip(source: &AbsolutePath, name: &str) -> Option<CommitId> {
+    // A custom fetch refspec can store an upstream outside refs/remotes/.
+    if !name.starts_with("refs/") || name.starts_with("refs/tags/") {
+        return None;
+    }
+    git_status::comparison_commit(source, name).ok().flatten()
+}
+
+struct ForceDeleteProof {
+    branch: String,
+    tip: CommitId,
+    target: String,
+    target_tip: CommitId,
+}
+
+impl ForceDeleteProof {
+    // Keep Git's checked-out branch protection. This narrows the race with
+    // other writers but cannot make `git branch -D` an atomic compare-and-delete.
+    fn still_current(&self, source: &AbsolutePath) -> bool {
+        branch_tip(source, &self.target).as_ref() == Some(&self.target_tip)
+            && branch_tip(source, &self.branch).as_ref() == Some(&self.tip)
+    }
+}
+
+/// After safe deletion fails, accept a merge into the local or remote base,
+/// or a configured upstream containing every local commit.
+fn force_delete_proof(
     source: &AbsolutePath,
     branch: &str,
     base_branch: &str,
     remote: Option<&str>,
-) -> bool {
-    // Fallback 1: branch is ancestor of base_branch (fully merged)
-    if refs::is_proven_ancestor(source, branch, base_branch) {
-        return true;
-    }
-
-    // Fallback 2: branch is ancestor of the base branch's remote-tracking ref.
-    if let Some(base_upstream) = base_branch_remote_ref(source, base_branch, remote) {
-        if refs::is_proven_ancestor(source, branch, &base_upstream) {
-            return true;
-        }
-    }
-
-    // Fallback 3: branch has upstream tracking and no unpushed commits
-    let Ok(Some(upstream)) = refs::branch_upstream(source, branch) else {
-        return false;
+) -> Option<ForceDeleteProof> {
+    let row = git_status::upstream_row(source, branch).ok()??;
+    let proof = |target, target_tip| ForceDeleteProof {
+        branch: format!("refs/heads/{branch}"),
+        tip: row.id.clone(),
+        target,
+        target_tip,
     };
-    matches!(
-        refs::has_no_unpushed_commits(source, branch, &upstream),
-        Ok(true)
-    )
+    let merged_into = |target: String| {
+        let tip = branch_tip(source, &target)?;
+        refs::is_proven_ancestor(source, &row.id, &tip).then(|| proof(target, tip))
+    };
+    merged_into(format!("refs/heads/{base_branch}"))
+        .or_else(|| base_branch_remote_ref(source, base_branch, remote).and_then(merged_into))
+        .or_else(|| {
+            let tip = branch_tip(source, &row.detail)?;
+            refs::has_no_unpushed_commits(source, &row.id, &tip)
+                .ok()?
+                .then(|| proof(row.detail, tip))
+        })
 }
 
 fn base_branch_remote_ref(
@@ -1039,15 +1063,13 @@ fn base_branch_remote_ref(
     remote: Option<&str>,
 ) -> Option<String> {
     if let Some(remote) = remote {
-        let remote_base_ref = format!("refs/remotes/{}/{}", remote, base_branch);
-        if matches!(crate::git::ref_exists(source, &remote_base_ref), Ok(true)) {
-            return Some(remote_base_ref);
-        }
-        return None;
+        return Some(format!("refs/remotes/{remote}/{base_branch}"));
     }
 
-    if let Ok(Some(upstream)) = refs::branch_upstream(source, base_branch) {
-        return Some(upstream);
+    if let Some(row) = git_status::upstream_row(source, base_branch).ok()? {
+        if !row.detail.is_empty() {
+            return Some(row.detail);
+        }
     }
 
     let mut matching = refs::remote_tracking_refs_for(source, base_branch).ok()?;
@@ -4600,11 +4622,72 @@ mod tests {
     }
 
     #[test]
+    fn missing_upstream_cannot_be_supplied_by_a_shadow_tag() {
+        let env = TestEnv::new();
+        let source = env.create_repo_with_remote("foo-api");
+        let git = |args: &[&str]| crate::git::git(&source, args).unwrap();
+        git(&["checkout", "-b", "topic"]);
+        commit_file(&source, "feature.txt", "local", "feature");
+        git(&["checkout", "main"]);
+        git(&["config", "branch.topic.remote", "origin"]);
+        git(&["config", "branch.topic.merge", "refs/heads/topic"]);
+        git(&["tag", "refs/remotes/origin/topic", "topic"]);
+        assert!(!branch_delete_would_succeed_without_force(&source, "topic"));
+        assert!(force_delete_proof(&source, "topic", "main", None).is_none());
+    }
+
+    #[test]
+    fn force_delete_follows_exact_custom_upstream_but_never_a_tag() {
+        let env = TestEnv::new();
+        let source = env.create_repo_with_remote("foo-api");
+        let git = |args: &[&str]| crate::git::git(&source, args).unwrap();
+        git(&["checkout", "-b", "topic"]);
+        commit_file(&source, "feature.txt", "pushed", "feature");
+        git(&["checkout", "main"]);
+        git(&["config", "branch.topic.remote", "origin"]);
+        git(&["config", "branch.topic.merge", "refs/heads/topic"]);
+        for (prefix, allowed) in [("refs/custom/origin", true), ("refs/tags", false)] {
+            git(&[
+                "config",
+                "remote.origin.fetch",
+                &format!("+refs/heads/*:{prefix}/*"),
+            ]);
+            git(&["update-ref", &format!("{prefix}/topic"), "refs/heads/topic"]);
+            assert_eq!(
+                branch_delete_would_succeed_without_force(&source, "topic"),
+                allowed
+            );
+            assert_eq!(
+                force_delete_proof(&source, "topic", "main", Some("origin")).is_some(),
+                allowed
+            );
+        }
+    }
+
+    #[test]
+    fn force_delete_proof_expires_when_either_tip_moves() {
+        let env = TestEnv::new();
+        let source = env.create_repo_with_remote("foo-api");
+        let git = |args: &[&str]| crate::git::git(&source, args).unwrap();
+        git(&["branch", "topic"]);
+        let proof = force_delete_proof(&source, "topic", "main", None).unwrap();
+        assert!(proof.still_current(&source));
+        commit_file(&source, "base.txt", "update", "advance base");
+        assert!(!proof.still_current(&source));
+        let refreshed = force_delete_proof(&source, "topic", "main", None).unwrap();
+        assert!(refreshed.still_current(&source));
+        git(&["checkout", "topic"]);
+        commit_file(&source, "local.txt", "unmerged", "advance topic");
+        git(&["checkout", "main"]);
+        assert!(!refreshed.still_current(&source));
+    }
+
+    #[test]
     fn force_delete_fallback_requires_evidence_for_local_only_commits() {
         let env = TestEnv::new();
         let source = env.create_repo_with_remote("foo-api");
         let git = |args: &[&str]| crate::git::git(&source, args).unwrap();
-        let safe = || can_safely_force_delete(&source, "topic", "main", None);
+        let safe = || force_delete_proof(&source, "topic", "main", None).is_some();
 
         // Exercise the fallback directly. Ordinary branch deletion can succeed
         // on its own when the topic is fully pushed.
@@ -4619,12 +4702,7 @@ mod tests {
         // base is usable until a second one makes the choice ambiguous.
         git(&["update-ref", "refs/remotes/origin/main", "topic"]);
         assert!(safe());
-        assert!(!can_safely_force_delete(
-            &source,
-            "topic",
-            "main",
-            Some("missing")
-        ));
+        assert!(force_delete_proof(&source, "topic", "main", Some("missing")).is_none());
         git(&["update-ref", "refs/remotes/other/main", "main"]);
         assert!(!safe());
         git(&["branch", "--set-upstream-to=origin/main", "main"]);
@@ -4684,10 +4762,10 @@ mod tests {
         crate::git::git(&wt_dir, &["config", "user.email", "test@test.com"]).unwrap();
         commit_file(&wt_dir, "feature.txt", "feature work", "feat: add feature");
 
-        // Merge the feature branch into main in the source repo (real merge, not squash).
-        // After this, branch is ancestor of main, but `-d` will fail because HEAD in
-        // the source repo is on main and the worktree branch check uses a different HEAD.
+        // Leave HEAD behind so `-d` cannot succeed on its own.
         crate::git::git(source, &["merge", branch]).unwrap();
+        crate::git::git(source, &["checkout", "--detach", "main^"]).unwrap();
+        assert!(!branch_delete_would_succeed_without_force(source, branch));
 
         let rm_result = cmd_rm(&forest_dir, &meta, false, false, None).unwrap();
 
